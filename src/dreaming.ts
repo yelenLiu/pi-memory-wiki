@@ -63,10 +63,17 @@ export function prepareInput(wiki: Wiki, projectId: string, sessions: SessionEvi
 }
 
 function parseJson(text: string): unknown {
-  const value = text.trim().replace(/^\x60{3}(?:json)?\s*([\s\S]*?)\s*\x60{3}$/i, "$1");
+  const fenced = [...text.matchAll(/\x60{3}(?:json)?[ \t]*\r?\n([\s\S]*?)\x60{3}/gi)];
   try {
-    return JSON.parse(value);
+    return JSON.parse(text.trim());
   } catch {
+    if (fenced.length === 1) {
+      try {
+        return JSON.parse(fenced[0][1].trim());
+      } catch {
+        // Report the same validation error for malformed fenced output.
+      }
+    }
     throw new Error("模型没有返回有效的 JSON。");
   }
 }

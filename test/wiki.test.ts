@@ -222,7 +222,8 @@ test("publishes verified changes only, keeps global citations opaque, and reject
   unsupported.claims[0].basis = "project-observation";
   assert.equal(await promoteGlobal(wiki, input, answers([privateTopic]), []), undefined);
   assert.equal(await promoteGlobal(wiki, input, answers([unsupported]), []), undefined);
-  const promotion = await promoteGlobal(wiki, input, answers(global), []);
+  const promotion = await promoteGlobal(wiki, input, async () =>
+    'Proposed updates:\n```json\n' + JSON.stringify(global) + '\n```', []);
   assert.ok(promotion);
   assert.match(promotion.topics[0].claims[0].evidence[0], /^wiki:[a-f0-9]{32}$/);
   assert.doesNotMatch(JSON.stringify(promotion.topics), /pi:test-mail/);

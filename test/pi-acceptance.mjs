@@ -206,7 +206,8 @@ try {
     const deadline = Date.now() + 120_000;
     while (Date.now() < deadline && !wiki.topics(wiki.head(), undefined).length) await delay(1000);
     const global = wiki.topics(wiki.head(), undefined);
-    assert.ok(global.some(topic => topic.claims.some(claim => claim.status === "verified" && /rename/i.test(claim.conclusion))), JSON.stringify(global));
+    assert.ok(global.some(topic => /rename/i.test([topic.slug, topic.title, ...topic.tags].join(" ")) &&
+      topic.claims.some(claim => claim.status === "verified" && claim.evidence.some(id => /^wiki:[a-f0-9]{32}$/.test(id)))), JSON.stringify(global));
   }, { persist: true });
 
   const globalRecall = await withPi(unrelated, true, ask => ask("用全局记忆查一下，同一文件系统 rename 原子替换后，已经打开的旧文件描述符能读到什么？请逐字复制工具输出中以 wiki: 开头的全局证据 ID。"));
