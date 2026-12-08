@@ -66,7 +66,7 @@ test("reviews and atomically merges two sessions, keeping superseded evidence an
   const a = collectSession(loadSession(first), "a012", projectA);
   const b = collectSession(loadSession(correction), "b003", projectA);
   const p1 = prepareInput(wiki, projectA, [a]);
-  const initial = await generateDraft(p1, answers("findings", [], topic([old])), async () => true);
+  const initial = await generateDraft(p1, answers(topic([old])), async () => true);
   assert.ok(initial);
   const firstId = wiki.saveDraft(initial);
   assert.match(wiki.review(firstId, projectA), /\+.*mailbox 分别加锁/);
@@ -149,7 +149,7 @@ for (const mode of ["draft", "publish"] as const) {
     const source = join(tmp, "fixture.jsonl");
     writeFileSync(source, lines.join("\n"));
     const wiki = new Wiki(home);
-    const responses = ["candidates", "[]", JSON.stringify(topic([old]))];
+    const responses = [JSON.stringify(topic([old]))];
     const notifications: string[] = [];
     let calls = 0;
     const ctx = {
@@ -183,7 +183,7 @@ for (const mode of ["draft", "publish"] as const) {
       maintainAutomatically(ctx, wiki, projectA, signal),
       maintainAutomatically(ctx, wiki, projectA, signal),
     ]);
-    assert.equal(calls, 3);
+    assert.equal(calls, 1);
     if (mode === "draft") {
       assert.match(notifications[0], /自动 Dreaming 草稿/);
       const [draft] = readdirSync(join(home, "drafts"));
@@ -207,7 +207,7 @@ test("publishes verified changes only, keeps global citations opaque, and reject
   const source = collectSession(loadSession(correction), "b003", projectA);
   const input = prepareInput(wiki, projectA, [source]);
   const guesses = { ...replacement, status: "unverified", conclusion: "Possible server cache issue." };
-  const draft = await generateDraft(input, answers("candidates", [], topic([replacement, guesses])), async () => true);
+  const draft = await generateDraft(input, answers(topic([replacement, guesses])), async () => true);
   assert.ok(draft);
   const { publishable, pending } = verifiedChanges(draft, input.topics);
   assert.equal(pending, true);
@@ -261,7 +261,7 @@ test("Pi tools search both scoped trees and refresh the pinned commit on the nex
   const input = prepareInput(wiki, projectA, [sources]);
   const sharedSlug = "mailbox-cursors";
   const projectTopics = topic([replacement]).map(topic => ({ ...topic, slug: sharedSlug }));
-  const draft = await generateDraft(input, answers("findings", [], projectTopics), async () => true);
+  const draft = await generateDraft(input, answers(projectTopics), async () => true);
   assert.ok(draft);
   const promote = [{
     slug: sharedSlug, title: "General mailbox sync", tags: ["cursor", "mailbox"],
