@@ -132,7 +132,8 @@ export function collectSession(session: ReturnType<typeof loadSession>, leafId: 
     const text = safeText(raw);
     if (!text) continue;
     candidates.push({ id: `pi:${session.header.id}#${entry.id}`, kind: message.role,
-      text: text.length > 1200 ? `${text.slice(0, 1200)}\n[excerpt truncated]` : text, order });
+      text: text.length > 1200 ? `${text.slice(0, 1200)}\n[excerpt truncated]` : text,
+      ...(message.role === "toolResult" && message.isError ? { failedTool: true as const } : {}), order });
   }
   const priority = { user: 3, toolResult: 2, assistant: 1 };
   candidates.sort((a, b) => priority[b.kind] - priority[a.kind] || b.order - a.order);
@@ -143,7 +144,7 @@ export function collectSession(session: ReturnType<typeof loadSession>, leafId: 
     return true;
   });
   selected.sort((a, b) => a.order - b.order);
-  const evidence = selected.map(({ id, kind, text }) => ({ id, kind, text }));
+  const evidence = selected.map(({ order: _order, ...item }) => item);
   const source: Source = { source: "pi", projectId, sessionId: session.header.id, leafId, version: session.header.version!, path: session.path };
   const compactions = branch.filter(entry => entry.type === "compaction").map(entry => `${entry.id} → ${entry.firstKeptEntryId}`);
   return { source, evidence, compactions, excluded: excluded + candidates.length - evidence.length };

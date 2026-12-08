@@ -1,5 +1,6 @@
 export const slugPattern = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const evidencePattern = /^pi:([a-zA-Z0-9_-]{1,128})#([a-zA-Z0-9_-]{1,128})$/;
+export const globalEvidencePattern = /^wiki:[a-f0-9]{32}$/;
 const claimPattern = /^(?:[a-f0-9]{20})$/;
 
 export type Status = "verified" | "unverified" | "superseded";
@@ -25,7 +26,7 @@ export function renderTopic(topic: Topic): string {
   return header.join("\n") + "\n" + claims.join("\n") + "\n";
 }
 
-export function parseTopic(slug: string, markdown: string): Topic {
+export function parseTopic(slug: string, markdown: string, global = false): Topic {
   const [header, ...sections] = markdown.trimEnd().split(/\n## /);
   const top = /^# ([^\n]+)\n\nTags: ([^\n]*)$/.exec(header.trimEnd());
   if (!top || sections.length === 0) throw new Error(`主题 ${slug} 格式无效。`);
@@ -34,7 +35,7 @@ export function parseTopic(slug: string, markdown: string): Topic {
     if (!fields) throw new Error(`主题 ${slug} 的结论格式无效。`);
     const [, id, conclusion, scope, status, replacedBy, observation, refs] = fields;
     const evidence = refs.split("\n").map(line => line.replace(/^  - /, ""));
-    if (!claimPattern.test(id) || evidence.some(ref => !evidencePattern.test(ref)) ||
+    if (!claimPattern.test(id) || evidence.some(ref => !(global ? globalEvidencePattern : evidencePattern).test(ref)) ||
         (status === "superseded" ? !claimPattern.test(replacedBy ?? "") : replacedBy !== undefined)) {
       throw new Error(`主题 ${slug} 的结论引用无效。`);
     }
@@ -47,8 +48,8 @@ export function parseTopic(slug: string, markdown: string): Topic {
   return { slug, title: top[1], tags: top[2] ? top[2].split(", ") : [], claims };
 }
 
-export function renderIndex(topics: Topic[]): string {
+export function renderIndex(topics: Topic[], global = false): string {
   const index = topics.map(({ slug, title, tags }) =>
     `- [${title}](topics/${slug}.md)${tags.length ? ` — ${tags.join(", ")}` : ""}`);
-  return ["# Project memory", "", ...index, ""].join("\n");
+  return [global ? "# Global memory" : "# Project memory", "", ...index, ""].join("\n");
 }

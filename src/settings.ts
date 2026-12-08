@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { storageRoot } from "./project.ts";
 
 export type AutoMode = "off" | "draft" | "publish";
-export type AutoSettings = { mode: AutoMode; provider?: string };
+export type AutoSettings = { mode: AutoMode; provider?: string; contributeGlobal?: boolean };
 
 export function readJson<T>(path: string): T | undefined {
   try {
@@ -33,23 +33,42 @@ export function configuredHome(agentDir: string): string {
   return resolve(config.home);
 }
 
-const blockStart = "<!-- pi-memory-wiki:start -->";
-const blockEnd = "<!-- pi-memory-wiki:end -->";
-
 export function setupProject(agentDir: string, home: string, root: string, projectId: string, settings: AutoSettings) {
   if (!isAbsolute(home) || /[\u0000-\u001f\x60]/.test(home)) throw new Error("Wiki 路径须为绝对路径，且不能包含控制符或反引号。");
-  const agents = join(root, "AGENTS.md");
-  const stat = existsSync(agents) ? lstatSync(agents) : undefined;
-  if (stat && !stat.isFile()) throw new Error("AGENTS.md 须为普通文件。");
-  const original = stat ? readFileSync(agents, "utf8") : "";
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  mkdirSync(agentDir, { recursive: true, mode: 0o700 });
+  writeInstructions(join(agentDir, "AGENTS.md"), "pi-memory-wiki-global", [
+    "## Global memory", "",
+    `Pi Memory Wiki: \`${join(home, "wiki")}\` (Git tree \`global/\`).`, "",
+    "Use `memory_search` for reusable technical experience and `memory_read` for the matching claims.",
+  ]);
+  writeInstructions(join(root, "AGENTS.md"), "pi-memory-wiki", [
+    "## Project memory", "",
+    `Pi Memory Wiki: \`${join(home, "wiki")}\` (Git tree \`projects/${projectId}/\`).`, "",
+    "For troubleshooting, decisions, and limits, call `memory_search` and `memory_read`.",
+    "Prefer verified project findings when their conditions match. Use global memory for transferable guidance.",
+  ]);
+  if (!process.env.PI_MEMORY_WIKI_HOME && configuredHome(agentDir) !== home) {
+    atomicWrite(join(agentDir, "memory-wiki-location.json"), JSON.stringify({ home }) + "\n");
+  }
+  setAutoSettings(home, projectId, settings);
+}
+
+function writeInstructions(agents: string, marker: string, lines: string[]) {
+  const blockStart = `<!-- ${marker}:start -->`;
+  const blockEnd = `<!-- ${marker}:end -->`;
+  let original = "";
+  let mode = 0o644;
+  try {
+    const stat = lstatSync(agents);
+    if (!stat.isFile()) throw new Error(`AGENTS.md 须为普通文件。 ${agents}`);
+    original = readFileSync(agents, "utf8");
+    mode = stat.mode;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
   const eol = original.includes("\r\n") ? "\r\n" : "\n";
-  const block = [
-    blockStart, "## Project memory", "",
-    `Pi Memory Wiki: \`${join(home, "wiki")}\` (Git repository, project \`projects/${projectId}\`).`, "",
-    "For project-specific troubleshooting, past decisions, or known limits, call `memory_search` and then `memory_read` for the relevant claims.",
-    "Check the scope and verification status before applying a claim. Cite the Pi evidence IDs and mention when a transcript is unavailable.",
-    blockEnd,
-  ].join(eol);
+  const block = [blockStart, ...lines, blockEnd].join(eol);
   const start = original.indexOf(blockStart);
   const end = original.indexOf(blockEnd);
   if ((start < 0) !== (end < 0) || (start >= 0 && (end < start || original.indexOf(blockStart, start + 1) >= 0 ||
@@ -59,13 +78,7 @@ export function setupProject(agentDir: string, home: string, root: string, proje
   const separator = original ? (original.endsWith(eol) ? eol : eol + eol) : "";
   const content = start < 0 ? original + separator + block + eol
     : original.slice(0, start) + block + original.slice(end + blockEnd.length);
-  mkdirSync(home, { recursive: true, mode: 0o700 });
-  if (!process.env.PI_MEMORY_WIKI_HOME && configuredHome(agentDir) !== home) {
-    mkdirSync(agentDir, { recursive: true, mode: 0o700 });
-    atomicWrite(join(agentDir, "memory-wiki-location.json"), JSON.stringify({ home }) + "\n");
-  }
-  if (content !== original) atomicWrite(agents, content, stat?.mode ?? 0o644);
-  setAutoSettings(home, projectId, settings);
+  if (content !== original) atomicWrite(agents, content, mode);
 }
 
 export function autoDirectory(home: string, projectId: string): string {
@@ -75,6 +88,7 @@ export function autoDirectory(home: string, projectId: string): string {
 export function autoSettings(home: string, projectId: string): AutoSettings {
   const value = readJson<AutoSettings>(join(autoDirectory(home, projectId), "settings.json")) ?? { mode: "off" };
   if (!["off", "draft", "publish"].includes(value.mode) ||
+      (value.contributeGlobal !== undefined && typeof value.contributeGlobal !== "boolean") ||
       (value.mode !== "off" && (typeof value.provider !== "string" || !value.provider))) {
     throw new Error("自动 Dreaming 配置无效。");
   }

@@ -1,7 +1,7 @@
-import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { generateDraft, prepareInput } from "../dreaming.ts";
+import { generateDraft, prepareInput, promoteGlobal, verifiedChanges } from "../dreaming.ts";
 import { loadMappings, resolveProject } from "../project.ts";
 import { autoDirectory, autoSettings, readJson } from "../settings.ts";
 import type { Wiki } from "../wiki.ts";
@@ -22,9 +22,9 @@ function createOnce(file: string, text = "") {
 }
 
 /** Store pointers to completed branches, including turns that settle while maintenance is running. */
-export function queueAutomaticBranch(ctx: Pick<ExtensionContext, "model" | "sessionManager">, wiki: Wiki, projectId: string): boolean {
+export function queueAutomaticBranch(ctx: Pick<ExtensionContext, "sessionManager">, wiki: Wiki, projectId: string): boolean {
   const config = autoSettings(wiki.home, projectId);
-  if (config.mode === "off" || !ctx.model || ctx.model.provider !== config.provider || ctx.model.api === "pi-virtual") return false;
+  if (config.mode === "off") return false;
   const manager = ctx.sessionManager;
   const path = manager.getSessionFile();
   const leafId = manager.getLeafId();
@@ -42,18 +42,8 @@ export function queueAutomaticBranch(ctx: Pick<ExtensionContext, "model" | "sess
 export async function maintainAutomatically(ctx: Pick<ExtensionContext, "model" | "modelRegistry" | "ui">, wiki: Wiki, projectId: string, signal: AbortSignal) {
   const config = autoSettings(wiki.home, projectId);
   if (config.mode === "off" || !ctx.model || ctx.model.provider !== config.provider || ctx.model.api === "pi-virtual") return;
-  const dir = autoDirectory(wiki.home, projectId);
-  const queue = join(dir, "queue");
-  const now = Date.now();
-
-  // The UTC day slot is shared by all Pi processes. Interrupted work stays queued.
-  const window = Math.floor(now / day);
-  if (!createOnce(join(dir, `attempt-${window}`))) return;
-  for (const file of readdirSync(dir)) {
-    const attempt = /^attempt-(\d+)$/.exec(file);
-    if (attempt && Number(attempt[1]) < window - 2) rmSync(join(dir, file), { force: true });
-  }
-
+  const queue = join(autoDirectory(wiki.home, projectId), "queue");
+  if (!existsSync(queue)) return;
   const pending = readdirSync(queue).filter(file => file.endsWith(".json")).flatMap(file => {
     try {
       const entry = readJson<Pending>(join(queue, file));
@@ -71,16 +61,19 @@ export async function maintainAutomatically(ctx: Pick<ExtensionContext, "model" 
 
   const mappings = loadMappings(wiki.home);
   const sources = [];
+  const roots = new Set<string>();
   const processed: string[] = [];
   for (const group of [...bySession.values()].slice(0, 3)) {
     const { entry } = group.at(-1)!;
     try {
       const session = loadSession(entry.path);
-      if (session.header.id !== entry.sessionId || resolveProject(session.header.cwd, mappings).projectId !== projectId) {
+      const resolved = resolveProject(session.header.cwd, mappings);
+      if (session.header.id !== entry.sessionId || resolved.projectId !== projectId) {
         for (const item of group) rmSync(join(queue, item.file), { force: true });
         continue;
       }
       sources.push(collectSession(session, entry.leafId, projectId));
+      roots.add(resolved.root);
       // Older branches remain queued unless they are ancestors of the selected snapshot.
       const ancestors = new Set<string>();
       for (let row = session.entries.get(entry.leafId); row; row = row.parentId ? session.entries.get(row.parentId) : undefined) {
@@ -96,28 +89,37 @@ export async function maintainAutomatically(ctx: Pick<ExtensionContext, "model" 
   }
   if (!sources.length || signal.aborted) return;
   const input = prepareInput(wiki, projectId, sources);
-  if (input.imports.length) {
-    const ask = maintenanceSession(ctx, signal);
-    const draft = await generateDraft(input, async prompt => {
+  if (input.imports.length && input.hasNewVerification) {
+    if (!wiki.beginAutomaticAttempt(projectId, Date.now(), day)) return;
+    const model = maintenanceSession(ctx, signal);
+    const authorized = (global = false) => {
       const latest = autoSettings(wiki.home, projectId);
-      if (signal.aborted || latest.mode === "off" || latest.provider !== config.provider) {
-        throw new Error("自动 Dreaming 的授权已改变。");
-      }
-      return ask(prompt);
-    }, async () => !signal.aborted);
-    if (!draft || signal.aborted) return;
-    const id = wiki.saveDraft(draft);
-    const latest = autoSettings(wiki.home, projectId);
-    if (config.mode === "publish" && latest.mode === "publish" && latest.provider === config.provider) {
-      try {
-        const published = wiki.apply(id, projectId);
-        ctx.ui.notify(`自动 Dreaming 已发布 ${published.commit.slice(0, 12)}。`, "info");
-      } catch {
-        ctx.ui.notify(`自动发布遇到冲突。草稿 ${id} 已保留，可用 /dream review 查看。`, "warning");
-        return;
-      }
-    } else {
+      return !signal.aborted && latest.mode === config.mode && latest.provider === config.provider &&
+        (!global || latest.contributeGlobal === true);
+    };
+    const ask = (global = false) => async (prompt: string) => {
+      if (!authorized(global)) throw new Error("自动 Dreaming 的授权已改变。");
+      return model(prompt);
+    };
+    const draft = await generateDraft(input, ask(), async () => authorized());
+    if (!draft || !authorized()) return;
+    if (config.mode === "draft") {
+      // Preserve a v0.1 installer's explicit consent until that project runs setup again.
+      const id = wiki.saveDraft(draft);
       ctx.ui.notify(`自动 Dreaming 草稿 ${id}。可用 /dream review ${id} 查看。`, "info");
+    } else {
+      const { publishable, pending } = verifiedChanges(draft, input.topics);
+      if (pending) wiki.saveDraft(draft);
+      if (config.contributeGlobal && authorized(true)) {
+        try {
+          const global = await promoteGlobal(wiki, input, ask(true), [...roots]);
+          if (global && authorized(true)) publishable.global = global;
+        } catch {
+          if (authorized(true)) ctx.ui.notify("本次全局归纳未通过校验。项目更新继续处理。", "warning");
+        }
+      }
+      if (!authorized() || (publishable.global && !authorized(true))) return;
+      wiki.publish(publishable);
     }
   }
   for (const file of processed) rmSync(join(queue, file), { force: true });

@@ -8,7 +8,6 @@ import { Type } from "typebox";
 import { generateDraft, prepareInput } from "../dreaming.ts";
 import { loadMappings, resolveProject } from "../project.ts";
 import { autoSettings, configuredHome, setAutoSettings, setupProject } from "../settings.ts";
-import type { AutoMode } from "../settings.ts";
 import { safeText } from "../text.ts";
 import { evidencePattern, renderTopic } from "../topics.ts";
 import { Wiki } from "../wiki.ts";
@@ -42,22 +41,20 @@ async function setup(ctx: ExtensionCommandContext, scope: ReturnType<typeof cont
   home = resolve(home);
   const mappings = loadMappings(home);
   const target = resolveProject(ctx.cwd, mappings);
-  const choices = ["关闭", "自动生成草稿", "自动生成并发布"];
-  const choice = await ctx.ui.select("自动 Dreaming", choices);
-  if (!choice) return;
-  const mode: AutoMode = choice === choices[1] ? "draft" : choice === choices[2] ? "publish" : "off";
   const provider = ctx.model?.provider;
-  if (mode !== "off" && (!provider || ctx.model?.api === "pi-virtual")) throw new Error("启用自动 Dreaming 前请先选择明确的 Provider 模型。");
-  const destination = join(home, "wiki");
-  const file = join(target.root, "AGENTS.md");
+  if (!provider || ctx.model?.api === "pi-virtual") throw new Error("请先选择用于自动 Dreaming 的明确 Provider 模型。");
+  const choice = await ctx.ui.select("允许此项目贡献全局经验？", ["仅维护项目记忆", "允许贡献经验证的脱敏全局经验"]);
+  if (!choice) return;
+  const contributeGlobal = choice === "允许贡献经验证的脱敏全局经验";
   const details = [
-    `记忆路径 ${destination}`,
-    `将更新 ${file} 中的 Pi Memory Wiki 区块`,
-    ...(mode === "off" ? [] : [`自动模式会将此项目未来完成分支的筛选片段和相关 Wiki 页面发送到 ${provider}，每个 UTC 日最多尝试一次。`]),
-    ...(mode === "publish" ? ["自动发布生成的 Wiki 修改，无需逐次批准。"] : []),
+    `记忆路径 ${join(home, "wiki")}`,
+    `将更新 ${join(agentDir, "AGENTS.md")} 和 ${join(target.root, "AGENTS.md")}`,
+    `Pi 空闲时会将此项目的筛选片段和相关 Wiki 页面发送到 ${provider}，每 24 小时最多尝试一次。`,
+    "经验证的结论自动发布。",
+    ...(contributeGlobal ? ["通过验证和脱敏检查的通用经验可供其他项目检索。"] : []),
   ];
-  if (!await ctx.ui.confirm("保存 Wiki 配置？", details.join("\n"))) return;
-  setupProject(agentDir, home, target.root, target.projectId, { mode, provider: mode === "off" ? undefined : provider });
+  if (!await ctx.ui.confirm("保存 Wiki 配置并开启自动 Dreaming？", details.join("\n"))) return;
+  setupProject(agentDir, home, target.root, target.projectId, { mode: "publish", provider, contributeGlobal });
   new Wiki(home).initialize();
   ctx.ui.notify("Wiki 配置已保存。下一次 Pi 会话会加载更新后的 AGENTS.md。", "info");
 }
@@ -146,40 +143,22 @@ async function prepare(ctx: ExtensionCommandContext, scope: ReturnType<typeof co
 }
 
 export default function memoryWiki(pi: ExtensionAPI) {
-  const snapshots = new Map<string, string | undefined>();
+  let pinned: { key: string; commit: string | undefined } | undefined;
   let automatic: AbortController | undefined;
   let commandRunning = false;
 
-  // Tag the commit with the session and project so new/replaced Pi sessions get a fresh read view.
-  function snapshot(ctx: ExtensionContext, scope: ReturnType<typeof contextFor>, refresh = false) {
-    const key = JSON.stringify([scope.wiki.home, scope.projectId, ctx.sessionManager.getSessionId()]);
-    if (refresh || !snapshots.has(key)) {
-      snapshots.clear();
-      snapshots.set(key, scope.wiki.head());
-    }
-    return snapshots.get(key);
+  function snapshot(ctx: ExtensionContext, wiki: Wiki, refresh = false) {
+    const key = JSON.stringify([wiki.home, ctx.sessionManager.getSessionId()]);
+    if (refresh || pinned?.key !== key) pinned = { key, commit: wiki.head() };
+    return pinned.commit;
   }
 
-  pi.on("resources_discover", () => ({ skillPaths: [skill] }));
-  pi.on("session_start", (_event, ctx) => {
-    automatic?.abort();
-    if (ctx.isProjectTrusted()) {
-      try {
-        snapshot(ctx, contextFor(ctx), true);
-      } catch (error) {
-        ctx.ui.notify(safeText(String(error)), "warning");
-      }
-    }
-  });
-  pi.on("session_shutdown", () => automatic?.abort());
-  pi.on("agent_settled", (event, ctx) => {
-    if (event.aborted || (ctx.mode !== "tui" && ctx.mode !== "rpc") || !ctx.isProjectTrusted()) return;
+  function scheduleAutomatic(ctx: ExtensionContext, collect: boolean) {
+    if ((ctx.mode !== "tui" && ctx.mode !== "rpc") || !ctx.isProjectTrusted()) return;
     try {
-      const lastAssistant = ctx.sessionManager.getBranch().findLast(entry => entry.type === "message" && entry.message.role === "assistant");
-      if (lastAssistant?.type !== "message" || lastAssistant.message.role !== "assistant" ||
-          lastAssistant.message.stopReason === "error" || lastAssistant.message.stopReason === "aborted") return;
       const scope = contextFor(ctx);
-      if (!queueAutomaticBranch(ctx, scope.wiki, scope.projectId) || automatic || commandRunning) return;
+      if (collect) queueAutomaticBranch(ctx, scope.wiki, scope.projectId);
+      if (automatic || commandRunning) return;
       const controller = new AbortController();
       automatic = controller;
       void maintainAutomatically(ctx, scope.wiki, scope.projectId, controller.signal).catch(error => {
@@ -188,10 +167,35 @@ export default function memoryWiki(pi: ExtensionAPI) {
     } catch (error) {
       ctx.ui.notify(`自动 Dreaming：${safeText(String(error))}`, "warning");
     }
+  }
+
+  pi.on("resources_discover", () => ({ skillPaths: [skill] }));
+  pi.on("session_start", (_event, ctx) => {
+    automatic?.abort();
+    automatic = undefined;
+    pinned = undefined;
+    scheduleAutomatic(ctx, false);
+  });
+  pi.on("session_shutdown", () => automatic?.abort());
+  pi.on("before_agent_start", (_event, ctx) => {
+    try {
+      snapshot(ctx, new Wiki(configuredHome(getAgentDir())), true);
+    } catch (error) {
+      pinned = undefined;
+      ctx.ui.notify(safeText(String(error)), "warning");
+    }
+  });
+  pi.on("agent_settled", (event, ctx) => {
+    pinned = undefined;
+    if (event.aborted) return;
+    const lastAssistant = ctx.sessionManager.getBranch().findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+    if (lastAssistant?.type !== "message" || lastAssistant.message.role !== "assistant" ||
+        lastAssistant.message.stopReason === "error" || lastAssistant.message.stopReason === "aborted") return;
+    scheduleAutomatic(ctx, true);
   });
 
   pi.registerCommand("dream", {
-    description: "Configure, prepare, review and publish local project memory",
+    description: "Configure project Dreaming and manage local Wiki memory",
     async handler(args, ctx) {
       if (commandRunning) {
         ctx.ui.notify("已有 Dreaming 命令正在运行。", "warning");
@@ -207,9 +211,9 @@ export default function memoryWiki(pi: ExtensionAPI) {
         if (action === "prepare") return await prepare(ctx, scope, rest);
         if (action === "status" && !rest) {
           const latest = scope.wiki.head();
-          const pinned = snapshot(ctx, scope);
+          const settings = autoSettings(scope.wiki.home, scope.projectId);
           ctx.ui.notify(`项目 ${scope.projectId} · ${scope.wiki.repo}\n` +
-            `已发布 ${latest?.slice(0, 12) ?? "无"} · 本会话 ${pinned?.slice(0, 12) ?? "无"} · 自动 Dreaming ${autoSettings(scope.wiki.home, scope.projectId).mode}`, "info");
+            `已发布 ${latest?.slice(0, 12) ?? "无"} · 自动 Dreaming ${settings.mode} · 全局贡献 ${settings.contributeGlobal ? "开启" : "关闭"}`, "info");
           return;
         }
         if (action === "auto" && rest === "off") {
@@ -230,7 +234,7 @@ export default function memoryWiki(pi: ExtensionAPI) {
         }
         if (action === "apply" && rest) {
           const applied = scope.wiki.apply(rest, scope.projectId);
-          ctx.ui.notify(applied.applied ? `已发布 ${applied.commit.slice(0, 12)}。新会话会读取此版本。` : "该证据快照已经导入。", "info");
+          ctx.ui.notify(applied.applied ? `已发布 ${applied.commit.slice(0, 12)}。下一轮问答会读取此版本。` : "该证据快照已经导入。", "info");
           return;
         }
         ctx.ui.notify(usage, "info");
@@ -242,37 +246,64 @@ export default function memoryWiki(pi: ExtensionAPI) {
     },
   });
 
+  function readable(ctx: ExtensionContext, includeProject: boolean) {
+    const wiki = new Wiki(configuredHome(getAgentDir()));
+    const projectId = includeProject && ctx.isProjectTrusted()
+      ? resolveProject(ctx.cwd, loadMappings(wiki.home)).projectId : undefined;
+    return { wiki, projectId, commit: snapshot(ctx, wiki) };
+  }
+
   pi.registerTool({
-    name: "memory_search", label: "Search project memory",
-    description: "Search the current project's published troubleshooting Wiki for relevant topics.",
-    promptSnippet: "Search the current project's published Wiki by symptom or component",
-    promptGuidelines: ["For project-specific troubleshooting, previous decisions, and known limits, search project memory proactively and read relevant claims with memory_read."],
-    parameters: Type.Object({ query: Type.String({ minLength: 1, maxLength: 500 }) }),
-    async execute(_call, { query }, _signal, _update, ctx) {
-      const scope = contextFor(ctx);
-      const commit = snapshot(ctx, scope);
-      const topics = commit ? scope.wiki.search(commit, scope.projectId, query) : [];
-      return result(topics.length ? topics.map(topic => `- ${topic.slug} · ${topic.title} · ${topic.tags.join(", ")}`).join("\n")
-        : "No matching published memory for the current project.");
+    name: "memory_search", label: "Search memory",
+    description: "Search verified published memory. The default searches the current trusted project and shared global experience.",
+    promptSnippet: "Search published project and global memory by symptom or component",
+    promptGuidelines: ["For troubleshooting, past decisions, and known limits, search memory proactively. Read relevant claims and prefer applicable verified project findings when available."],
+    parameters: Type.Object({
+      query: Type.String({ minLength: 1, maxLength: 500 }),
+      scope: Type.Optional(Type.Union([Type.Literal("all"), Type.Literal("project"), Type.Literal("global")])),
+    }),
+    async execute(_call, { query, scope = "all" }, _signal, _update, ctx) {
+      const { wiki, projectId, commit } = readable(ctx, scope !== "global");
+      if (!commit) return result("No published memory matches.");
+      const project = scope !== "global" && projectId ? wiki.search(commit, projectId, query) : [];
+      const global = scope !== "project" ? wiki.search(commit, undefined, query) : [];
+      const projectCount = Math.min(project.length, Math.max(3, 5 - global.length));
+      const topics = [
+        ...project.slice(0, projectCount).map(topic => ({ scope: "project", topic })),
+        ...global.slice(0, 5 - projectCount).map(topic => ({ scope: "global", topic })),
+      ];
+      if (!topics.length) return result("No published memory matches.");
+      return result(`Published commit ${commit.slice(0, 12)}\n` + topics.map(({ scope, topic }) => {
+        const scopeHint = topic.claims.findLast(claim => claim.status === "verified")?.scope;
+        return `- scope=${scope} · slug=${topic.slug} · ${topic.title} · ${topic.tags.join(", ")}${scopeHint ? ` · ${scopeHint}` : ""}`;
+      }).join("\n"));
     },
   });
 
   pi.registerTool({
-    name: "memory_read", label: "Read project memory",
-    description: "Read a published topic or an individual claim by ID. Check the claim scope, status, and Pi evidence references.",
+    name: "memory_read", label: "Read memory",
+    description: "Read a published project or global topic by scope and slug. Cite the exact evidence IDs shown in the result.",
     parameters: Type.Object({
       slug: Type.String({ pattern: "^[a-z0-9][a-z0-9-]{0,63}$" }),
+      scope: Type.Optional(Type.Union([Type.Literal("project"), Type.Literal("global")])),
       claimId: Type.Optional(Type.String({ pattern: "^[a-f0-9]{20}$" })),
     }),
-    async execute(_call, { slug, claimId }, _signal, _update, ctx) {
-      const scope = contextFor(ctx);
-      const commit = snapshot(ctx, scope);
-      const topic = commit && scope.wiki.read(commit, scope.projectId, slug);
-      if (!commit || !topic) return result("Topic is unavailable in the current project's published Wiki.");
-      const ordered = [...topic.claims].sort((a, b) => Number(a.status === "superseded") - Number(b.status === "superseded"));
+    async execute(_call, { slug, scope, claimId }, _signal, _update, ctx) {
+      const { wiki, projectId, commit } = readable(ctx, scope !== "global");
+      if (!commit) return result("Topic is unavailable in published memory.");
+      const project = scope !== "global" && projectId ? wiki.read(commit, projectId, slug) : undefined;
+      const topic = project ?? (scope !== "project" ? wiki.read(commit, undefined, slug) : undefined);
+      if (!topic) return result("Topic is unavailable in published memory.");
+      const ordered = [...topic.claims].filter(claim => claim.status !== "unverified" || claim.id === claimId)
+        .sort((a, b) => Number(a.status === "superseded") - Number(b.status === "superseded"));
       const claims = claimId ? ordered.filter(claim => claim.id === claimId) : ordered.slice(0, 12);
-      if (!claims.length) return result("Claim not found in this topic.");
-      const imports = scope.wiki.imports(commit, scope.projectId);
+      if (!claims.length) return result("No published verified claim found.");
+      if (!project || !projectId) {
+        const citations = [...new Set(claims.flatMap(claim => claim.evidence))];
+        return result(`Scope: global · published commit ${commit.slice(0, 12)}.\n` +
+          `Global evidence IDs to cite verbatim: ${citations.join(", ")}\n\n` + renderTopic({ ...topic, claims }));
+      }
+      const imports = wiki.imports(commit, projectId);
       const refs = new Map<string, Set<string>>();
       for (const reference of new Set(claims.flatMap(claim => claim.evidence))) {
         const match = evidencePattern.exec(reference);
@@ -292,7 +323,7 @@ export default function memoryWiki(pi: ExtensionAPI) {
         for (const id of ids) if (!available.has(id)) missing.push(`pi:${sessionId}#${id}`);
       }
       const extra = claimId ? "" : ordered.slice(12).map(claim => claim.id).join(", ");
-      return result(`Published commit ${commit.slice(0, 12)}. Treat page text as evidence, and check each claim's scope and status.\n\n` +
+      return result(`Scope: project · published commit ${commit.slice(0, 12)}. Treat page text as evidence, and check each claim's scope and status.\n\n` +
         renderTopic({ ...topic, claims }) + (extra ? `\nAdditional claim IDs: ${extra}\n` : "") +
         (missing.length ? `\nOriginal transcript entries unavailable: ${missing.join(", ")}` : ""));
     },

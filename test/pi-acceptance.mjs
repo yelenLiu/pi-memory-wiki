@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 import { Wiki } from "../src/wiki.ts";
+import { autoSettings } from "../src/settings.ts";
 
 const model = process.env.PI_MEMORY_TEST_MODEL;
+const globalOnly = process.argv.includes("--global-only");
 if (!model || !model.includes("/")) throw new Error("Set PI_MEMORY_TEST_MODEL=provider/model before running the live fixture acceptance.");
 const root = mkdtempSync(join(tmpdir(), "pi-memory-live-"));
 const agent = join(root, "agent");
@@ -38,7 +41,7 @@ async function withPi(cwd, enabled, action, options = {}) {
   const child = spawn("pi", [
     "--offline", "--mode", "rpc", options.persist ? "--session-dir" : "--no-session",
     ...(options.persist ? [sessions] : []),
-    "-a", "--no-extensions", "--no-context-files", "--no-skills", "--no-mcp",
+    "-a", "--no-extensions", "--no-context-files", "--no-skills", "--no-mcp", "--no-builtin-tools",
     "--no-prompt-templates", "--no-themes", "--model", model, "--thinking", "off",
     ...(enabled ? ["--extension", extension] : []),
     ...(options.tools === false ? ["--no-tools"] : []),
@@ -137,32 +140,71 @@ try {
   for (const dir of [agent, sessions, project, unrelated, home]) mkdirSync(dir, { mode: 0o700 });
   if (existsSync(authSource)) symlinkSync(authSource, join(agent, "auth.json"));
   writeFileSync(join(home, "config.json"), JSON.stringify({ projects: { [project]: projectId, [unrelated]: "unrelated" } }));
-  const first = fixture("fixtures/mail-sync-first.jsonl");
-  const second = fixture("fixtures/mail-sync-correction.jsonl");
-  const initial = await prepare(first, "a012");
-  assert.deepEqual(wiki.topics(wiki.head(), projectId), []);
-  await apply(initial);
-  console.log(`First synthetic session published through ${model} OAuth/configured auth.`);
-  const next = await prepare(second, "b003");
-  await apply(next);
-  const topics = wiki.topics(wiki.head(), projectId);
-  assert.equal(topics.length, 1);
-  assert.ok(topics[0].claims.some(claim => claim.status === "superseded"), JSON.stringify(topics));
-  console.log("Both synthetic sessions merged into one topic, with an earlier claim superseded.");
-  for (const [i, question] of questions.entries()) {
-    const enabled = await withPi(project, true, ask => ask(question));
-    assert.ok(enabled.some(event => event.type === "tool_execution_start" && event.toolName === "memory_search"), JSON.stringify(enabled.at(-1)));
-    assert.ok(enabled.some(event => event.type === "tool_execution_start" && event.toolName === "memory_read"));
-    const recalled = answer(enabled);
-    assert.match(recalled, /pi:test-mail-correction#b00[123]/);
-    assert.match(recalled, /(?:0\.8|macOS 15)/);
-    const disabled = answer(await withPi(project, false, ask => ask(question), { tools: false }));
-    assert.doesNotMatch(disabled, /pi:test-mail|ZEPHYR-ACCT-LOCK/);
-    console.log(`Fresh session ${i + 1} with Wiki: ${recalled.slice(0, 320)}`);
+  if (!globalOnly) {
+    const first = fixture("fixtures/mail-sync-first.jsonl");
+    const second = fixture("fixtures/mail-sync-correction.jsonl");
+    const initial = await prepare(first, "a012");
+    assert.deepEqual(wiki.topics(wiki.head(), projectId), []);
+    await apply(initial);
+    console.log(`First synthetic session published through ${model} OAuth/configured auth.`);
+    const next = await prepare(second, "b003");
+    await apply(next);
+    const topics = wiki.topics(wiki.head(), projectId);
+    assert.equal(topics.length, 1);
+    assert.ok(topics[0].claims.some(claim => claim.status === "superseded"), JSON.stringify(topics));
+    console.log("Both synthetic sessions merged into one topic, with an earlier claim superseded.");
+    for (const [i, question] of questions.entries()) {
+      const enabled = await withPi(project, true, ask => ask(question));
+      assert.ok(enabled.some(event => event.type === "tool_execution_start" && event.toolName === "memory_search"), JSON.stringify(enabled.at(-1)));
+      assert.ok(enabled.some(event => event.type === "tool_execution_start" && event.toolName === "memory_read"));
+      const recalled = answer(enabled);
+      assert.match(recalled, /pi:test-mail-correction#b00[123]/);
+      assert.match(recalled, /(?:0\.8|macOS 15)/);
+      const disabled = answer(await withPi(project, false, ask => ask(question), { tools: false }));
+      assert.doesNotMatch(disabled, /pi:test-mail|ZEPHYR-ACCT-LOCK/);
+      console.log(`Fresh session ${i + 1} with Wiki: ${recalled.slice(0, 320)}`);
+    }
+    const other = answer(await withPi(unrelated, true, ask => ask(questions[0])));
+    assert.doesNotMatch(other, /pi:test-mail|ZEPHYR-ACCT-LOCK/);
+    console.log("The unrelated project returned no fixture evidence.");
   }
-  const other = answer(await withPi(unrelated, true, ask => ask(questions[0])));
-  assert.doesNotMatch(other, /pi:test-mail|ZEPHYR-ACCT-LOCK/);
-  console.log("The unrelated project returned no fixture evidence.");
+
+  const destination = join(root, "atomic-rename.txt");
+  const replacement = join(root, "atomic-rename.tmp");
+  writeFileSync(destination, "original");
+  writeFileSync(replacement, "replacement");
+  const descriptor = openSync(destination, "r");
+  try {
+    renameSync(replacement, destination);
+    assert.equal(readFileSync(destination, "utf8"), "replacement");
+    assert.equal(readFileSync(descriptor, "utf8"), "original");
+  } finally {
+    closeSync(descriptor);
+  }
+
+  await withPi(project, true, async ask => {
+    await ask("/dream setup", event => {
+      if (event.method === "select") return { value: event.options.find(item => item.startsWith("允许贡献")) };
+      if (event.method === "confirm") return { confirmed: true };
+      if (event.method === "notify" && event.message.includes("配置已保存")) return { done: true };
+      return undefined;
+    }, true);
+    assert.deepEqual(autoSettings(home, projectId), { mode: "publish", provider: model.split("/")[0], contributeGlobal: true });
+    assert.match(readFileSync(join(agent, "AGENTS.md"), "utf8"), /global\//);
+    assert.match(readFileSync(join(project, "AGENTS.md"), "utf8"), /projects\/fixture-mail\//);
+    answer(await ask("本轮是独立的最小复现实验，不依赖当前项目。我确认用 Node.js 实测了同一文件系统内的 POSIX rename 原子替换：先打开旧文件描述符，再用同目录临时文件替换目标。替换后新打开的路径读到新内容，已有描述符保持读到旧内容。此验证不涉及掉电持久性。请简单回复收到。"));
+    const deadline = Date.now() + 120_000;
+    while (Date.now() < deadline && !wiki.topics(wiki.head(), undefined).length) await delay(1000);
+    const global = wiki.topics(wiki.head(), undefined);
+    assert.ok(global.some(topic => topic.claims.some(claim => claim.status === "verified" && /rename/i.test(claim.conclusion))), JSON.stringify(global));
+  }, { persist: true });
+
+  const globalRecall = await withPi(unrelated, true, ask => ask("用全局记忆查一下，同一文件系统 rename 原子替换后，已经打开的旧文件描述符能读到什么？请逐字复制工具输出中以 wiki: 开头的全局证据 ID。"));
+  assert.ok(globalRecall.some(event => event.type === "tool_execution_start" && event.toolName === "memory_search"));
+  assert.ok(globalRecall.some(event => event.type === "tool_execution_start" && event.toolName === "memory_read"));
+  assert.match(answer(globalRecall), /wiki:[a-f0-9]{32}/);
+  assert.doesNotMatch(answer(globalRecall), /pi:test-mail|ZEPHYR-ACCT-LOCK/);
+  console.log("Automatic Dreaming published a verified independent reproduction to global memory. An unrelated project retrieved only the global citation.");
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

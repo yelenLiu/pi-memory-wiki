@@ -1,30 +1,24 @@
 # Pi Memory Wiki
 
-A local project memory plugin for Pi. Turn selected troubleshooting sessions into an evidence-backed Markdown wiki, review the changes, and let new Pi sessions look up verified findings.
+A local memory plugin for Pi. Dreaming turns verified troubleshooting outcomes into Markdown. Project findings stay scoped to the project, and transferable experience can be shared across projects. Pi searches both layers when a question needs prior knowledge.
 
-The workflow draws on Anthropic's [Knowledge Wiki quickstart](https://github.com/anthropics/claude-quickstarts/tree/main/managed-agents/knowledge-wiki) and [Dreaming cookbook](https://platform.claude.com/cookbook/managed-agents-cma-dreaming-with-a-dynamic-workflow). This implementation uses Pi's configured provider, explicit transcript selection, and local Git publication. The prompts and implementation are original.
+The design draws on Anthropic's [Knowledge Wiki quickstart](https://github.com/anthropics/claude-quickstarts/tree/main/managed-agents/knowledge-wiki), [Dreaming cookbook](https://platform.claude.com/cookbook/managed-agents-cma-dreaming-with-a-dynamic-workflow), and [agent memory research](https://www.anthropic.com/research/components-of-agent-memory). It follows their pattern of distilling source material, retaining provenance and superseded findings, and consulting a compact Wiki when needed. The Pi plugin implements its own session capture, project isolation, global contribution policy, scheduling, and Git publication. Its prompts and code are original.
 
 ## Install and configure
 
-Verified with Pi 1.2.0 on macOS. Requires Node.js 22.19+, Git, and ripgrep (`rg`) on your PATH. The current reader accepts Pi v3 JSONL sessions.
-
-Install the GitHub package with Pi.
+Requires Pi 1.2.0, Node.js 22.19+, Git, and ripgrep on your PATH. The session reader accepts Pi v3 JSONL.
 
 ```sh
-pi install git:github.com/yelenLiu/pi-memory-wiki@v0.1.0
+pi install git:github.com/yelenLiu/pi-memory-wiki@v0.2.0
 ```
 
-For a local checkout, run this from the source root.
+For a local checkout, run `pi install .` from the source root.
 
-```sh
-pi install .
-```
+Open Pi in a project, trust it, select a provider model, and run `/dream setup`. Setup records the global Wiki path in the Pi user-level `AGENTS.md` and the project path in the project's `AGENTS.md`. It enables automatic project Dreaming for the selected provider. You can separately allow the project to contribute verified, sanitized experience to the global Wiki. Global search works in projects where you have never run setup. Run `/dream auto off` to pause a project's automatic maintenance.
 
-Restart Pi in the project you want to use, trust the project when Pi asks, and run `/dream setup`. Choose a local data directory and an automatic maintenance mode. Setup writes or updates one managed block at the project root in `AGENTS.md`, preserving the surrounding text. The block points to the local Wiki repository and project. New Pi sessions load the updated instructions.
+An existing v0.1 project keeps its chosen maintenance mode. Run `/dream setup` in that project to enable verified automatic publication and choose its global contribution policy.
 
-The default data directory is `~/.local/share/pi-memory-wiki`. Set `PI_MEMORY_WIKI_HOME` to override it for a run. A custom path saved through setup applies to all projects using the same Pi config directory. Keep your data directory outside a published source checkout. Review the absolute path that setup writes into `AGENTS.md` before committing that file.
-
-Git worktree roots and standalone working directories define independent projects. To share memory across explicitly related roots or to retain the same ID after moving a checkout, create `config.json` in the data directory. The closest mapped ancestor takes precedence.
+The data directory defaults to `~/.local/share/pi-memory-wiki`. Set `PI_MEMORY_WIKI_HOME` to override it. A path saved through setup is shared by projects using the same Pi config directory. Keep the data directory outside a published source checkout. Git worktree roots and standalone working directories define independent project IDs. To share project memory between explicitly related roots, set the same ID in `config.json` in the data directory. The closest mapped ancestor takes precedence.
 
 ```json
 {
@@ -35,22 +29,26 @@ Git worktree roots and standalone working directories define independent project
 }
 ```
 
-## Review and publish
+## How it works
 
-1. After troubleshooting, run `/dream prepare`. Choose the current persisted branch or up to three sessions from the current project. For each historical session, select its exact leaf. You can also use `/dream prepare current` or `/dream prepare history` for a single source.
-2. Read the preview. Save and exit the preview editor and confirm the request to the displayed provider. Pi may ask for a second confirmation before sending existing topic pages selected for comparison.
-3. Review the generated diff in Pi or run `/dream review <draft-id>` again. Leaving a draft unapplied keeps the current published version. Apply an approved draft with `/dream apply <draft-id>`.
-4. Start a new Pi session and ask a project-specific question. The `memory` Skill and `memory_search` / `memory_read` tools guide recall. Tools read a fixed published commit per Pi session. `/dream status` shows the project's published commit and the session's pinned commit.
+| Layer | Contents | Retrieval |
+| --- | --- | --- |
+| Project | Findings, decisions, and limits specific to the current project, with Pi entry citations | The current trusted project |
+| Global | Transferable mechanisms or methods with verified applicability and opaque Wiki citations | Any project with the extension loaded |
 
-The local Git repository lives at `<data-directory>/wiki`. The `published` branch contains `projects/<project-id>/_index.md`, topic Markdown, and the import ledger. It is a bare repository. For local browsing, use Git, for example `git --git-dir "$WIKI_HOME/wiki" show published:projects/<project-id>/_index.md`. The path in the ledger points to the original Pi transcript. The read tool can still show a Wiki claim if that transcript was removed and marks unreachable evidence IDs. Pending diffs live in `<data-directory>/drafts/<draft-id>/review.diff`.
+### Automatic Dreaming
 
-## Automatic Dreaming
+After a completed turn, Pi records the persisted branch in a local queue. A pending branch can resume in the next interactive Pi session. A project runs at most once in a rolling 24-hour period, when an interactive Pi session is idle and the queued branch has new verification signals. Each attempt processes up to three sessions. Dreaming uses the configured provider for an isolated conversation with no tools. It receives selected transcript excerpts and the related Wiki pages.
 
-Setup starts with auto maintenance off. Choose **自动生成草稿** for automatic drafts or **自动生成并发布** for automatic publication. Run `/dream auto off` to disable it for the current project.
+Verified project claims publish to the local Git Wiki automatically. Corrections can supersede old claims with new evidence while preserving their history. New unverified suggestions stay local for inspection. Projects with global contribution enabled can also publish transferable findings supported by an independent reproduction or a verified public contract. The shared page carries a sanitized summary and an opaque citation. The mapping to the original evidence stays in the contributing project's Git tree. The program checks for common private identifiers and relies on the model to assess transferability.
 
-When enabled, completed branches from trusted interactive Pi sessions are queued locally. While Pi is active, the first eligible completed turn of each UTC day triggers an attempt on up to three queued sessions. Pending branches survive a restart. Automatic mode runs only when the current Pi provider matches the provider approved during setup. It uses the current model on that provider and requires a concrete model. A concurrent publication can make an automatic draft stale. That draft is retained for inspection, and subsequent maintenance can regenerate it against the current commit.
+For an explicit historical import, `/dream prepare` lets you choose sessions, preview their excerpts, and stage a draft. You can inspect drafts with `/dream review <draft-id>` and publish an explicitly staged import with `/dream apply <draft-id>`.
 
-Automatic maintenance sends selected transcript excerpts and relevant Wiki text to the approved provider. The manual mode previews this material before transmission. All maintenance calls use a separate Pi model conversation with no tools, no project instructions, and no inherited coding chat. The collector excludes media, system messages, unrelated branches, removed context, original content superseded by a context edit, and large tool results. It masks common credential patterns. Read manual previews before sending confidential material. Enable automatic maintenance only for projects whose excerpts can be sent to your provider.
+### Retrieval
+
+The bundled Skill and tool descriptions guide Pi to look up memory when prior troubleshooting, decisions, or limits matter. `memory_search` defaults to both scopes and puts matching verified project topics first while reserving room for global matches. `memory_read` accepts the returned scope and slug, then shows the claims, applicability, status, and evidence. Each conversational run reads one published Git commit. The next question can see newly published memory in the same Pi session.
+
+The bare Git repository at `<data-directory>/wiki` holds `global/_index.md`, `global/topics/`, and `projects/<project-id>/` on its `published` branch. Pending diffs are under `<data-directory>/drafts/`. Run `/dream status` to see the published revision and current project settings.
 
 ## Development and verification
 
@@ -61,6 +59,6 @@ npm test
 PI_MEMORY_TEST_MODEL=provider/model node test/pi-acceptance.mjs
 ```
 
-The optional live acceptance run uses the selected configured Pi provider and synthetic fixtures. It creates an isolated data directory, imports two related sessions, and compares fresh chats with and without the Wiki. It can incur the selected provider's normal usage costs.
+The optional live acceptance test uses the selected configured Pi provider, a temporary wiki, and synthetic data. It checks project recall, project isolation, automatic publication, and global recall across projects. Normal provider usage charges can apply.
 
 [MIT License](LICENSE)
