@@ -38,7 +38,7 @@ The data directory defaults to `~/.local/share/pi-memory-wiki`. Set `PI_MEMORY_W
 
 ### Automatic Dreaming
 
-After a completed turn, Pi records the persisted branch in a local queue. A pending branch can resume in the next interactive Pi session. A project runs at most once in a rolling 24-hour period, when an interactive Pi session is idle and the queued branch has new verification signals. Each attempt processes up to three sessions. Dreaming uses the configured provider for an isolated conversation with no tools. It receives selected transcript excerpts and the related Wiki pages.
+After a completed turn, Pi records the persisted branch in a local queue. A pending branch can resume in the next interactive Pi session. A project runs at most once in a rolling 24-hour period, when an interactive Pi session is idle and the queued branch has new verification signals. Each attempt processes up to three sessions. Dreaming uses the configured provider in isolated, tool-free model conversations that receive selected transcript excerpts and related Wiki pages.
 
 Verified project claims publish to the local Git Wiki automatically. Corrections can supersede old claims with new evidence while preserving their history. New unverified suggestions stay local for inspection. Projects with global contribution enabled can also publish transferable findings supported by an independent reproduction or a verified public contract. The shared page carries a sanitized summary and an opaque citation. The mapping to the original evidence stays in the contributing project's Git tree. The program checks for common private identifiers and relies on the model to assess transferability.
 

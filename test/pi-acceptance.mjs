@@ -50,6 +50,16 @@ async function withPi(cwd, enabled, action, options = {}) {
   // Register rejection handling immediately in case spawn fails before a prompt begins.
   close.catch(() => {});
   const lines = createInterface({ input: child.stdout });
+  if (options.persist) lines.on("line", line => {
+    try {
+      const event = JSON.parse(line);
+      if (event.type === "extension_ui_request" && event.method === "notify" && event.notifyType !== "info") {
+        console.warn(event.message);
+      }
+    } catch {
+      // Pi may write non-RPC output during startup.
+    }
+  });
   let stderr = "";
   child.stderr.on("data", data => { stderr = (stderr + data).slice(-3000); });
   let seq = 0;

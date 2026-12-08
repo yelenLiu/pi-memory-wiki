@@ -5,6 +5,7 @@ import { generateDraft, prepareInput, promoteGlobal, verifiedChanges } from "../
 import { loadMappings, resolveProject } from "../project.ts";
 import { autoDirectory, autoSettings, readJson } from "../settings.ts";
 import type { Wiki } from "../wiki.ts";
+import { safeText } from "../text.ts";
 import { maintenanceSession } from "./model.ts";
 import { collectSession, loadSession } from "./sessions.ts";
 
@@ -91,15 +92,17 @@ export async function maintainAutomatically(ctx: Pick<ExtensionContext, "model" 
   const input = prepareInput(wiki, projectId, sources);
   if (input.imports.length && input.hasNewVerification) {
     if (!wiki.beginAutomaticAttempt(projectId, Date.now(), day)) return;
-    const model = maintenanceSession(ctx, signal);
     const authorized = (global = false) => {
       const latest = autoSettings(wiki.home, projectId);
       return !signal.aborted && latest.mode === config.mode && latest.provider === config.provider &&
         (!global || latest.contributeGlobal === true);
     };
-    const ask = (global = false) => async (prompt: string) => {
-      if (!authorized(global)) throw new Error("自动 Dreaming 的授权已改变。");
-      return model(prompt);
+    const ask = (global = false) => {
+      const model = maintenanceSession(ctx, signal);
+      return async (prompt: string) => {
+        if (!authorized(global)) throw new Error("自动 Dreaming 的授权已改变。");
+        return model(prompt);
+      };
     };
     const draft = await generateDraft(input, ask(), async () => authorized());
     if (!draft || !authorized()) return;
@@ -114,8 +117,8 @@ export async function maintainAutomatically(ctx: Pick<ExtensionContext, "model" 
         try {
           const global = await promoteGlobal(wiki, input, ask(true), [...roots]);
           if (global && authorized(true)) publishable.global = global;
-        } catch {
-          if (authorized(true)) ctx.ui.notify("本次全局归纳未通过校验。项目更新继续处理。", "warning");
+        } catch (error) {
+          if (authorized(true)) ctx.ui.notify(`本次全局归纳未通过校验。项目更新继续处理。 ${safeText(String(error))}`, "warning");
         }
       }
       if (!authorized() || (publishable.global && !authorized(true))) return;

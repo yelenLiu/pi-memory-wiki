@@ -220,9 +220,9 @@ test("publishes verified changes only, keeps global citations opaque, and reject
   privateTopic.title = "https://private.internal/account";
   const unsupported = structuredClone(global[0]);
   unsupported.claims[0].basis = "project-observation";
-  assert.equal(await promoteGlobal(wiki, input, answers([], [privateTopic]), []), undefined);
-  assert.equal(await promoteGlobal(wiki, input, answers([], [unsupported]), []), undefined);
-  const promotion = await promoteGlobal(wiki, input, answers([], global), []);
+  assert.equal(await promoteGlobal(wiki, input, answers([privateTopic]), []), undefined);
+  assert.equal(await promoteGlobal(wiki, input, answers([unsupported]), []), undefined);
+  const promotion = await promoteGlobal(wiki, input, answers(global), []);
   assert.ok(promotion);
   assert.match(promotion.topics[0].claims[0].evidence[0], /^wiki:[a-f0-9]{32}$/);
   assert.doesNotMatch(JSON.stringify(promotion.topics), /pi:test-mail/);
@@ -266,7 +266,7 @@ test("Pi tools search both scoped trees and refresh the pinned commit on the nex
     slug: sharedSlug, title: "General mailbox sync", tags: ["cursor", "mailbox"],
     claims: [{ ...replacement, scope: "Shared cursor across two workers", basis: "independent-reproduction" }],
   }];
-  const global = await promoteGlobal(wiki, input, answers([], promote), []);
+  const global = await promoteGlobal(wiki, input, answers(promote), []);
   assert.ok(global);
   const hooks = new Map<string, (_event: unknown, ctx: ExtensionToolContext) => void>();
   const tools = new Map<string, Parameters<ExtensionAPI["registerTool"]>[0]>();
