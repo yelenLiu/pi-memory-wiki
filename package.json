@@ -1,0 +1,41 @@
+{
+  "name": "pi-memory-wiki",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "pi": {
+    "extensions": [
+      "./src/pi/index.ts"
+    ],
+    "skills": [
+      "./skills/memory"
+    ]
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.2.0",
+    "@types/node": "^22.0.0",
+    "typebox": "1.3.27",
+    "typescript": "^5.8.0"
+  },
+  "description": "Evidence-backed project memory and local Dreaming for the Pi coding agent",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "memory",
+    "wiki",
+    "dreaming"
+  ],
+  "files": [
+    "src",
+    "skills",
+    "README.md",
+    "LICENSE"
+  ]
+}

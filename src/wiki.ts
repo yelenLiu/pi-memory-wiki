@@ -1,0 +1,258 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { digest, gitEnvironment, projectIdPattern } from "./project.ts";
+import { parseTopic, renderIndex, renderTopic, slugPattern } from "./topics.ts";
+import type { Topic } from "./topics.ts";
+
+const publishedRef = "refs/heads/published";
+const oid = /^[a-f0-9]{40}$/;
+const draftPattern = /^[a-f0-9]{32}$/;
+
+export type Import = {
+  fingerprint: string;
+  source: "pi";
+  projectId: string;
+  sessionId: string;
+  leafId: string;
+  version: number;
+  inputDigest: string;
+  path: string;
+};
+export type DraftData = { version: 1; base: string; projectId: string; imports: Import[]; topics: Topic[] };
+
+function git(repo: string | undefined, args: string[], options: { input?: string; index?: string; cwd?: string; accepted?: number[] } = {}): string {
+  const env: NodeJS.ProcessEnv = gitEnvironment();
+  if (options.index) env.GIT_INDEX_FILE = options.index;
+  Object.assign(env, {
+    GIT_AUTHOR_NAME: "Pi Memory Wiki", GIT_AUTHOR_EMAIL: "pi-memory-wiki@localhost",
+    GIT_COMMITTER_NAME: "Pi Memory Wiki", GIT_COMMITTER_EMAIL: "pi-memory-wiki@localhost",
+  });
+  const result = spawnSync("git", [
+    "-c", "core.hooksPath=/dev/null", ...(repo ? [`--git-dir=${repo}`] : []), ...args,
+  ], { encoding: "utf8", input: options.input, maxBuffer: 8 * 1024 * 1024, env, cwd: options.cwd });
+  if (result.error) throw result.error;
+  if (!(options.accepted ?? [0]).includes(result.status ?? -1)) {
+    throw new Error(`Git ${args[0]} 失败。 ${result.stderr.trim()}`);
+  }
+  return result.stdout;
+}
+
+function projectTree(id: string): string {
+  if (!projectIdPattern.test(id)) throw new Error("无效项目 ID。");
+  return `projects/${id}/`;
+}
+
+export class Wiki {
+  readonly home: string;
+  readonly repo: string;
+  constructor(home: string) {
+    this.home = resolve(home);
+    this.repo = join(this.home, "wiki");
+  }
+
+  initialize(): string {
+    if (!existsSync(this.repo)) {
+      mkdirSync(this.home, { recursive: true, mode: 0o700 });
+      const stage = mkdtempSync(join(this.home, ".wiki-"));
+      try {
+        git(undefined, ["init", "--bare", "--object-format=sha1", "--initial-branch=published", stage]);
+        const tree = git(stage, ["mktree"], { input: "" }).trim();
+        const commit = git(stage, ["commit-tree", tree, "-m", "Initialize Pi Memory Wiki"]).trim();
+        git(stage, ["update-ref", publishedRef, commit, "0".repeat(40)]);
+        try {
+          renameSync(stage, this.repo);
+        } catch (error) {
+          if (!["EEXIST", "ENOTEMPTY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+        }
+      } finally {
+        rmSync(stage, { force: true, recursive: true });
+      }
+    }
+    const commit = this.head();
+    if (!commit) throw new Error("Wiki 缺少发布分支。");
+    return commit;
+  }
+
+  head(): string | undefined {
+    if (!existsSync(this.repo)) return undefined;
+    const commit = git(this.repo, ["rev-parse", "--verify", publishedRef]).trim();
+    if (!oid.test(commit)) throw new Error("Wiki 发布版本无效。");
+    return commit;
+  }
+
+  private files(commit: string, projectId: string): string[] {
+    if (!oid.test(commit)) throw new Error("无效的 Wiki 版本。");
+    return git(this.repo, ["ls-tree", "-r", "--name-only", "-z", commit, "--", projectTree(projectId)]).split("\0").filter(Boolean);
+  }
+
+  private blob(commit: string, file: string): string {
+    return git(this.repo, ["cat-file", "blob", `${commit}:${file}`]);
+  }
+
+  imports(commit: string, projectId: string): Import[] {
+    const file = `${projectTree(projectId)}_imports.json`;
+    if (!this.files(commit, projectId).includes(file)) return [];
+    const imports = JSON.parse(this.blob(commit, file));
+    if (!Array.isArray(imports) || imports.some(record => record.projectId !== projectId)) {
+      throw new Error("Wiki 导入记录无效。");
+    }
+    return imports;
+  }
+
+  topics(commit: string, projectId: string): Topic[] {
+    const prefix = `${projectTree(projectId)}topics/`;
+    return this.files(commit, projectId).filter(file => file.startsWith(prefix) && file.endsWith(".md")).map(file => {
+      const slug = file.slice(prefix.length, -3);
+      if (!slugPattern.test(slug)) throw new Error("Wiki 包含无效的主题路径。");
+      return parseTopic(slug, this.blob(commit, file));
+    });
+  }
+
+  search(commit: string, projectId: string, query: string): Topic[] {
+    const indexPath = `${projectTree(projectId)}_index.md`;
+    if (!this.files(commit, projectId).includes(indexPath)) return [];
+    const metadata = new Map<string, string>();
+    for (const line of this.blob(commit, indexPath).split("\n")) {
+      const item = /^- \[([^\]]+)\]\(topics\/([a-z0-9-]+)\.md\)(?: — (.+))?$/.exec(line);
+      if (item) metadata.set(item[2], [item[2], item[1], item[3] ?? ""].join(" "));
+    }
+    return rankTopics(this.topics(commit, projectId), query, metadata);
+  }
+
+  read(commit: string, projectId: string, slug: string): Topic | undefined {
+    if (!slugPattern.test(slug)) throw new Error("无效的主题 slug。");
+    const file = `${projectTree(projectId)}topics/${slug}.md`;
+    return this.files(commit, projectId).includes(file) ? parseTopic(slug, this.blob(commit, file)) : undefined;
+  }
+
+  private filesForDraft(data: DraftData): Map<string, { before?: string; after: string }> {
+    const root = projectTree(data.projectId);
+    const files = new Set(this.files(data.base, data.projectId));
+    const output = new Map<string, { before?: string; after: string }>();
+    const add = (path: string, after: string) => {
+      const before = files.has(path) ? this.blob(data.base, path) : undefined;
+      if (after !== before) output.set(path, { before, after });
+    };
+    const topics = new Map(this.topics(data.base, data.projectId).map(topic => [topic.slug, topic]));
+    for (const topic of data.topics) {
+      if (!slugPattern.test(topic.slug)) throw new Error("草稿包含无效的主题 slug。");
+      topics.set(topic.slug, topic);
+      add(`${root}topics/${topic.slug}.md`, renderTopic(topic));
+    }
+    add(`${root}_index.md`, renderIndex([...topics.values()].sort((a, b) => a.slug.localeCompare(b.slug))));
+    add(`${root}_imports.json`, JSON.stringify([...this.imports(data.base, data.projectId), ...data.imports], null, 2) + "\n");
+    return output;
+  }
+
+  private diff(data: DraftData): string {
+    const temp = mkdtempSync(join(tmpdir(), "pi-memory-diff-"));
+    try {
+      mkdirSync(join(temp, "before"));
+      mkdirSync(join(temp, "after"));
+      for (const [path, { before, after }] of this.filesForDraft(data)) {
+        for (const [dir, content] of [["before", before], ["after", after]] as const) {
+          if (content === undefined) continue;
+          mkdirSync(join(temp, dir, path, ".."), { recursive: true });
+          writeFileSync(join(temp, dir, path), content);
+        }
+      }
+      return git(undefined, ["diff", "--no-index", "--no-color", "--no-ext-diff", "--no-textconv", "--", "before", "after"],
+        { cwd: temp, accepted: [0, 1] }).replace(/^(diff --git a\/(?:before|after)\/|--- a\/before\/|\+\+\+ b\/after\/)/gm, line => line.replace(/(?:before|after)\/$/, ""))
+        .replace(/^(diff --git .* b\/)after\//gm, "$1");
+    } finally {
+      rmSync(temp, { force: true, recursive: true });
+    }
+  }
+
+  saveDraft(data: DraftData): string {
+    const json = JSON.stringify(data, null, 2) + "\n";
+    const id = digest(json).slice(0, 32);
+    const dir = join(this.home, "drafts");
+    mkdirSync(dir, { mode: 0o700, recursive: true });
+    if (existsSync(join(dir, id))) return id;
+    const stage = mkdtempSync(join(dir, ".draft-"));
+    try {
+      writeFileSync(join(stage, "draft.json"), json, { mode: 0o600 });
+      writeFileSync(join(stage, "review.diff"), this.diff(data), { mode: 0o600 });
+      try {
+        renameSync(stage, join(dir, id));
+      } catch (error) {
+        if (!["EEXIST", "ENOTEMPTY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      }
+      return id;
+    } finally {
+      rmSync(stage, { force: true, recursive: true });
+    }
+  }
+
+  loadDraft(id: string, projectId: string): DraftData {
+    if (!draftPattern.test(id)) throw new Error("无效的草稿 ID。");
+    const json = readFileSync(join(this.home, "drafts", id, "draft.json"), "utf8");
+    if (digest(json).slice(0, 32) !== id) throw new Error("草稿内容已更改，请重新生成。");
+    const data: DraftData = JSON.parse(json);
+    if (data.version !== 1 || data.projectId !== projectId) throw new Error("草稿版本无效或属于其他项目。");
+    return data;
+  }
+
+  review(id: string, projectId: string): string {
+    return this.diff(this.loadDraft(id, projectId));
+  }
+
+  apply(id: string, projectId: string): { commit: string; applied: boolean } {
+    const draft = this.loadDraft(id, projectId);
+    const head = this.initialize();
+    const imported = new Set(this.imports(head, projectId).map(record => record.fingerprint));
+    if (draft.imports.every(record => imported.has(record.fingerprint))) return { commit: head, applied: false };
+    if (head !== draft.base) throw new Error("Wiki 发布版本已改变。请重新生成并审阅草稿。");
+    const stage = mkdtempSync(join(tmpdir(), "pi-memory-index-"));
+    try {
+      const index = join(stage, "index");
+      git(this.repo, ["read-tree", head], { index });
+      for (const [path, { after }] of this.filesForDraft(draft)) {
+        const blob = git(this.repo, ["hash-object", "-w", "--stdin"], { input: after }).trim();
+        git(this.repo, ["update-index", "--add", "--cacheinfo", `100644,${blob},${path}`], { index });
+      }
+      const tree = git(this.repo, ["write-tree"], { index }).trim();
+      const commit = git(this.repo, ["commit-tree", tree, "-p", head, "-m", `Publish memory for ${projectId} (${id})`]).trim();
+      try {
+        git(this.repo, ["update-ref", publishedRef, commit, head]);
+      } catch (error) {
+        if (this.head() !== head) throw new Error("Wiki 已被另一会话发布。请重新生成并审阅草稿。");
+        throw error;
+      }
+      return { commit, applied: true };
+    } finally {
+      rmSync(stage, { force: true, recursive: true });
+    }
+  }
+}
+
+function searchTerms(query: string): string[] {
+  const terms = query.toLowerCase().normalize("NFKC").match(/[\p{Script=Han}]+|[a-z0-9][a-z0-9_.-]*/gu) ?? [];
+  return [...new Set(terms.flatMap(term => {
+    if (!/^\p{Script=Han}{2,}$/u.test(term)) return [term];
+    const chars = [...term];
+    return chars.slice(0, -1).map((char, i) => char + chars[i + 1]);
+  }).filter(term => term.length >= 2 || /^\p{Script=Han}$/u.test(term)))].slice(0, 36);
+}
+
+export function rankTopics(topics: Topic[], query: string, index?: Map<string, string>): Topic[] {
+  const terms = searchTerms(query);
+  if (!terms.length || !topics.length) return [];
+  const metadata = topics.map(topic => (index?.get(topic.slug) ?? [topic.slug, topic.title, ...topic.tags].join(" ")).toLowerCase().normalize("NFKC"));
+  const activeText = topics.map(topic => topic.claims.filter(claim => claim.status !== "superseded")
+    .map(claim => `${claim.conclusion} ${claim.scope} ${claim.observation ?? ""}`).join(" ").toLowerCase().normalize("NFKC"));
+  const rg = spawnSync("rg", ["--no-config", "--color", "never", "-n", "-F", ...terms.flatMap(term => ["-e", term]), "-"],
+    { input: activeText.join("\n") + "\n", encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+  if (rg.error) throw rg.error;
+  if (rg.status !== 0 && rg.status !== 1) throw new Error("rg 搜索失败。");
+  const matching = new Set(rg.stdout.split("\n").filter(Boolean).map(line => Number.parseInt(line, 10) - 1));
+  return topics.map((topic, i) => ({
+    topic,
+    score: terms.reduce((sum, term) => sum + (metadata[i].includes(term) ? 4 : 0) +
+      (matching.has(i) && activeText[i].includes(term) ? 1 : 0), 0),
+  })).filter(({ score }) => score > 0).sort((a, b) => b.score - a.score || a.topic.slug.localeCompare(b.topic.slug))
+    .slice(0, 5).map(({ topic }) => topic);
+}

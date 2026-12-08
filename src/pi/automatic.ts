@@ -1,0 +1,124 @@
+import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { generateDraft, prepareInput } from "../dreaming.ts";
+import { loadMappings, resolveProject } from "../project.ts";
+import { autoDirectory, autoSettings, readJson } from "../settings.ts";
+import type { Wiki } from "../wiki.ts";
+import { maintenanceSession } from "./model.ts";
+import { collectSession, loadSession } from "./sessions.ts";
+
+type Pending = { path: string; sessionId: string; leafId: string; queuedAt: number };
+const day = 24 * 60 * 60 * 1000;
+
+function createOnce(file: string, text = "") {
+  try {
+    writeFileSync(file, text, { flag: "wx", mode: 0o600 });
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw error;
+  }
+}
+
+/** Store pointers to completed branches, including turns that settle while maintenance is running. */
+export function queueAutomaticBranch(ctx: Pick<ExtensionContext, "model" | "sessionManager">, wiki: Wiki, projectId: string): boolean {
+  const config = autoSettings(wiki.home, projectId);
+  if (config.mode === "off" || !ctx.model || ctx.model.provider !== config.provider || ctx.model.api === "pi-virtual") return false;
+  const manager = ctx.sessionManager;
+  const path = manager.getSessionFile();
+  const leafId = manager.getLeafId();
+  if (!path || !leafId) return false;
+  const current = loadSession(path);
+  if (current.header.id !== manager.getSessionId() || !current.entries.has(leafId) ||
+      resolveProject(current.header.cwd, loadMappings(wiki.home)).projectId !== projectId) return false;
+  const queue = join(autoDirectory(wiki.home, projectId), "queue");
+  mkdirSync(queue, { recursive: true, mode: 0o700 });
+  const record: Pending = { path: current.path, sessionId: current.header.id, leafId, queuedAt: Date.now() };
+  createOnce(join(queue, `${record.sessionId}#${leafId}.json`), JSON.stringify(record));
+  return true;
+}
+
+export async function maintainAutomatically(ctx: Pick<ExtensionContext, "model" | "modelRegistry" | "ui">, wiki: Wiki, projectId: string, signal: AbortSignal) {
+  const config = autoSettings(wiki.home, projectId);
+  if (config.mode === "off" || !ctx.model || ctx.model.provider !== config.provider || ctx.model.api === "pi-virtual") return;
+  const dir = autoDirectory(wiki.home, projectId);
+  const queue = join(dir, "queue");
+  const now = Date.now();
+
+  // The UTC day slot is shared by all Pi processes. Interrupted work stays queued.
+  const window = Math.floor(now / day);
+  if (!createOnce(join(dir, `attempt-${window}`))) return;
+  for (const file of readdirSync(dir)) {
+    const attempt = /^attempt-(\d+)$/.exec(file);
+    if (attempt && Number(attempt[1]) < window - 2) rmSync(join(dir, file), { force: true });
+  }
+
+  const pending = readdirSync(queue).filter(file => file.endsWith(".json")).flatMap(file => {
+    try {
+      const entry = readJson<Pending>(join(queue, file));
+      return entry ? [{ file, entry }] : [];
+    } catch {
+      return [];
+    }
+  }).sort((a, b) => a.entry.queuedAt - b.entry.queuedAt);
+  const bySession = new Map<string, typeof pending>();
+  for (const item of pending) {
+    const group = bySession.get(item.entry.sessionId) ?? [];
+    group.push(item);
+    bySession.set(item.entry.sessionId, group);
+  }
+
+  const mappings = loadMappings(wiki.home);
+  const sources = [];
+  const processed: string[] = [];
+  for (const group of [...bySession.values()].slice(0, 3)) {
+    const { entry } = group.at(-1)!;
+    try {
+      const session = loadSession(entry.path);
+      if (session.header.id !== entry.sessionId || resolveProject(session.header.cwd, mappings).projectId !== projectId) {
+        for (const item of group) rmSync(join(queue, item.file), { force: true });
+        continue;
+      }
+      sources.push(collectSession(session, entry.leafId, projectId));
+      // Older branches remain queued unless they are ancestors of the selected snapshot.
+      const ancestors = new Set<string>();
+      for (let row = session.entries.get(entry.leafId); row; row = row.parentId ? session.entries.get(row.parentId) : undefined) {
+        ancestors.add(row.id);
+      }
+      processed.push(...group.filter(item => ancestors.has(item.entry.leafId)).map(item => item.file));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        for (const item of group) rmSync(join(queue, item.file), { force: true });
+      }
+      ctx.ui.notify(`自动 Dreaming 无法读取会话 ${entry.sessionId}。`, "warning");
+    }
+  }
+  if (!sources.length || signal.aborted) return;
+  const input = prepareInput(wiki, projectId, sources);
+  if (input.imports.length) {
+    const ask = maintenanceSession(ctx, signal);
+    const draft = await generateDraft(input, async prompt => {
+      const latest = autoSettings(wiki.home, projectId);
+      if (signal.aborted || latest.mode === "off" || latest.provider !== config.provider) {
+        throw new Error("自动 Dreaming 的授权已改变。");
+      }
+      return ask(prompt);
+    }, async () => !signal.aborted);
+    if (!draft || signal.aborted) return;
+    const id = wiki.saveDraft(draft);
+    const latest = autoSettings(wiki.home, projectId);
+    if (config.mode === "publish" && latest.mode === "publish" && latest.provider === config.provider) {
+      try {
+        const published = wiki.apply(id, projectId);
+        ctx.ui.notify(`自动 Dreaming 已发布 ${published.commit.slice(0, 12)}。`, "info");
+      } catch {
+        ctx.ui.notify(`自动发布遇到冲突。草稿 ${id} 已保留，可用 /dream review 查看。`, "warning");
+        return;
+      }
+    } else {
+      ctx.ui.notify(`自动 Dreaming 草稿 ${id}。可用 /dream review ${id} 查看。`, "info");
+    }
+  }
+  for (const file of processed) rmSync(join(queue, file), { force: true });
+}
