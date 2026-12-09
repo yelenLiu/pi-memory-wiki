@@ -275,6 +275,8 @@ test("Pi tools search both scoped trees and refresh the pinned commit on the nex
     on: (name: string, handler: (_event: unknown, ctx: ExtensionToolContext) => void) => hooks.set(name, handler),
     registerTool: (definition: Parameters<ExtensionAPI["registerTool"]>[0]) => tools.set(definition.name, definition),
     registerCommand: () => {},
+    registerFlag: () => {},
+    getFlag: () => false,
   } as unknown as ExtensionAPI);
 
   const context = (cwd: string, trusted = true) => ({

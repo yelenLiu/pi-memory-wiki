@@ -9,15 +9,19 @@ import { generateDraft, prepareInput } from "../dreaming.ts";
 import { loadMappings, resolveProject } from "../project.ts";
 import { autoSettings, configuredHome, setAutoSettings, setupProject } from "../settings.ts";
 import { safeText } from "../text.ts";
-import { evidencePattern, renderTopic } from "../topics.ts";
+import { documentEvidencePattern, evidencePattern, renderTopic } from "../topics.ts";
 import { Wiki } from "../wiki.ts";
-import { maintainAutomatically, queueAutomaticBranch } from "./automatic.ts";
-import { maintenanceSession } from "./model.ts";
+import { maintainAutomatically, queueAutomaticBranch, runQueuedWorkflow } from "./automatic.ts";
+import { maintenanceSession, workflowWorker } from "./model.ts";
+import { installNightly } from "./schedule.ts";
+import { availableDocument, documentInput, documentPaths } from "../workflow/inputs.ts";
+import { captureFailure, runWorkflow, workflowReports } from "../workflow/engine.ts";
 import { availableEvidence, collectSession, discoverSessions, loadSession, readHeader } from "./sessions.ts";
 
 const skill = fileURLToPath(new URL("../../skills/memory/SKILL.md", import.meta.url));
 const result = (text: string) => ({ content: [{ type: "text" as const, text }], details: {} });
-const usage = "/dream setup | status | prepare [current|history] | review [draft-id] | apply <draft-id> | auto off";
+const usage = "/dream setup | run | build <path> | organize [project|global] | history [project|global] | rollback [run|project|global] | runs | schedule [hour] | status | prepare | review | apply | auto off";
+const nightlyPrefix = "PI_MEMORY_WIKI_NIGHTLY_";
 
 function contextFor(ctx: ExtensionContext) {
   if (!ctx.isProjectTrusted()) throw new Error("请先在 Pi 中信任当前项目。");
@@ -42,20 +46,28 @@ async function setup(ctx: ExtensionCommandContext, scope: ReturnType<typeof cont
   const mappings = loadMappings(home);
   const target = resolveProject(ctx.cwd, mappings);
   const provider = ctx.model?.provider;
-  if (!provider || ctx.model?.api === "pi-virtual") throw new Error("请先选择用于自动 Dreaming 的明确 Provider 模型。");
+  const model = ctx.model?.id;
+  if (!model || !provider || ctx.model?.api === "pi-virtual") throw new Error("请先选择用于自动 Dreaming 的明确 Provider 模型。");
   const choice = await ctx.ui.select("允许此项目贡献全局经验？", ["仅维护项目记忆", "允许贡献经验证的脱敏全局经验"]);
   if (!choice) return;
   const contributeGlobal = choice === "允许贡献经验证的脱敏全局经验";
   const details = [
     `记忆路径 ${join(home, "wiki")}`,
     `将更新 ${join(agentDir, "AGENTS.md")} 和 ${join(target.root, "AGENTS.md")}`,
-    `Pi 空闲时会将此项目的筛选片段和相关 Wiki 页面发送到 ${provider}，每 24 小时最多尝试一次。`,
+    `定时或手动 Dreaming 会将此项目已完成的分支经上下文编辑和脱敏后，分页发送给 ${provider}/${model}，并读取本项目 Wiki。`,
     "经验证的结论自动发布。",
     ...(contributeGlobal ? ["通过验证和脱敏检查的通用经验可供其他项目检索。"] : []),
   ];
   if (!await ctx.ui.confirm("保存 Wiki 配置并开启自动 Dreaming？", details.join("\n"))) return;
-  setupProject(agentDir, home, target.root, target.projectId, { mode: "publish", provider, contributeGlobal });
+  setupProject(agentDir, home, target.root, target.projectId, { mode: "publish", provider, contributeGlobal, workflow: { root: target.root, model } });
   new Wiki(home).initialize();
+  if (process.platform === "darwin" && await ctx.ui.confirm("启用每晚 01:00 自动 Dreaming？", "安装 macOS 用户级定时任务，Pi 关闭时也可运行。")) {
+    try {
+      ctx.ui.notify(`定时任务已启用：${installNightly(agentDir, home)}。`, "info");
+    } catch (error) {
+      ctx.ui.notify(`定时任务安装失败：${safeText(String(error))}。可用 /dream schedule 重试。`, "warning");
+    }
+  }
   ctx.ui.notify("Wiki 配置已保存。下一次 Pi 会话会加载更新后的 AGENTS.md。", "info");
 }
 
@@ -142,10 +154,35 @@ async function prepare(ctx: ExtensionCommandContext, scope: ReturnType<typeof co
   await ctx.ui.editor(`未发布 · ${id}`, scope.wiki.review(id, scope.projectId));
 }
 
+async function showHistory(ctx: ExtensionCommandContext, wiki: Wiki, projectId: string | undefined, restore: boolean) {
+  const head = wiki.head();
+  const available = wiki.history(projectId);
+  if (!head || !available.length) {
+    ctx.ui.notify("此记忆层暂无发布历史。", "info");
+    return;
+  }
+  const choices = (restore ? available.filter(entry => entry.commit !== head) : available)
+    .map(entry => `${entry.commit}  ${entry.date}`);
+  if (!choices.length) {
+    ctx.ui.notify("此记忆层暂无可恢复版本。", "info");
+    return;
+  }
+  const selection = await ctx.ui.select(restore ? "选择要恢复的版本" : "选择要查看的版本", choices);
+  if (!selection || !choices.includes(selection)) return;
+  const [commit] = selection.split(" ");
+  if (!restore) {
+    await ctx.ui.editor(`Wiki 改动 ${commit.slice(0, 12)}`, wiki.changes(commit, projectId));
+    return;
+  }
+  if (!await ctx.ui.confirm("恢复这个 Wiki 版本？", `记忆层 ${projectId ?? "global"} 将恢复到 ${commit.slice(0, 12)}，并创建一条新的发布记录。`)) return;
+  ctx.ui.notify(`Wiki 已恢复并发布 ${wiki.restore(commit, projectId, head).slice(0, 12)}。`, "info");
+}
+
 export default function memoryWiki(pi: ExtensionAPI) {
   let pinned: { key: string; commit: string | undefined } | undefined;
   let automatic: AbortController | undefined;
   let commandRunning = false;
+  pi.registerFlag("memory-wiki-nightly", { type: "boolean", description: "Run the local unattended Wiki workflow over RPC" });
 
   function snapshot(ctx: ExtensionContext, wiki: Wiki, refresh = false) {
     const key = JSON.stringify([wiki.home, ctx.sessionManager.getSessionId()]);
@@ -154,11 +191,11 @@ export default function memoryWiki(pi: ExtensionAPI) {
   }
 
   function scheduleAutomatic(ctx: ExtensionContext, collect: boolean) {
-    if ((ctx.mode !== "tui" && ctx.mode !== "rpc") || !ctx.isProjectTrusted()) return;
+    if (pi.getFlag("memory-wiki-nightly") || (ctx.mode !== "tui" && ctx.mode !== "rpc") || !ctx.isProjectTrusted()) return;
     try {
       const scope = contextFor(ctx);
       if (collect) queueAutomaticBranch(ctx, scope.wiki, scope.projectId);
-      if (automatic || commandRunning) return;
+      if (autoSettings(scope.wiki.home, scope.projectId).workflow || automatic || commandRunning) return;
       const controller = new AbortController();
       automatic = controller;
       void maintainAutomatically(ctx, scope.wiki, scope.projectId, controller.signal).catch(error => {
@@ -202,12 +239,96 @@ export default function memoryWiki(pi: ExtensionAPI) {
         return;
       }
       commandRunning = true;
+      const scheduled = args.trim().startsWith("nightly ") && pi.getFlag("memory-wiki-nightly") && ctx.mode === "rpc";
       try {
         await ctx.waitForIdle();
         const scope = contextFor(ctx);
         const [, action = "", rest = ""] = /^(\S*)\s*(.*)$/.exec(args.trim()) ?? [];
         if (action !== "status" && !ctx.hasUI) throw new Error("这个命令需要 Pi 终端界面或支持对话框的 RPC 客户端。");
         if (action === "setup" && !rest) return await setup(ctx, scope);
+        if ((action === "run" && !rest) || scheduled) {
+          const settings = autoSettings(scope.wiki.home, scope.projectId);
+          if (scheduled && (rest !== scope.projectId || settings.workflow?.root !== scope.root || settings.workflow?.model !== ctx.model?.id)) {
+            throw new Error("定时项目或 Provider 模型与已保存的授权不一致。");
+          }
+          const report = await runQueuedWorkflow(ctx, scope.wiki, scope.projectId);
+          const commit = report.commit ?? report.base;
+          ctx.ui.notify(scheduled ? `${nightlyPrefix}OK ${commit}` :
+            `Dreaming 已完成 · ${report.inputs.length} 份输入 · Wiki ${commit.slice(0, 12)}。`, "info");
+          return;
+        }
+        if (action === "schedule" && (!rest || /^(?:[0-9]|1[0-9]|2[0-3])$/.test(rest))) {
+          const config = autoSettings(scope.wiki.home, scope.projectId);
+          if (!config.workflow || config.mode !== "publish") throw new Error("请先完成 /dream setup。");
+          const hour = rest ? Number(rest) : 1;
+          if (await ctx.ui.confirm("安装夜间维护？", `定时任务每天本地时间 ${String(hour).padStart(2, "0")}:00 运行。`)) {
+            ctx.ui.notify(`定时任务已启用：${installNightly(scope.agentDir, scope.wiki.home, hour)}。`, "info");
+          }
+          return;
+        }
+        if (action === "build") {
+          const source = rest || await ctx.ui.input("输入要导入的文件或目录");
+          if (!source?.trim()) return;
+          const path = resolve(ctx.cwd, source.trim().replace(/^~\//, homedir() + "/"));
+          let paths: string[];
+          try { paths = documentPaths(path); } catch (error) {
+            captureFailure(scope.wiki, scope.projectId, "build", basename(path), error);
+            throw error;
+          }
+          if (!ctx.model || ctx.model.api === "pi-virtual") throw new Error("请选择明确的 Provider 模型。");
+          if (!await ctx.ui.confirm("从文档构建项目 Wiki？",
+              `${paths.length} 份文档将脱敏并分页发送给 ${ctx.model.provider}/${ctx.model.id}，成功后自动发布。`)) return;
+          const inputs = paths.map(file => {
+            try { return documentInput(file, scope.projectId); } catch (error) {
+              captureFailure(scope.wiki, scope.projectId, "build", basename(file), error);
+              throw error;
+            }
+          });
+          const report = await runWorkflow({ ...scope, mode: "build", inputs, worker: workflowWorker(ctx) });
+          ctx.ui.notify(`文档 Wiki 已完成 · ${report.inputs.length} 份输入 · ${report.commit?.slice(0, 12)}。`, "info");
+          return;
+        }
+        if (action === "organize" && (!rest || rest === "project" || rest === "global")) {
+          const target = rest === "global" ? "global" : "project";
+          if (!ctx.model || ctx.model.api === "pi-virtual") throw new Error("请选择明确的 Provider 模型。");
+          if (!await ctx.ui.confirm("独立整理整层 Wiki？", `将用 ${ctx.model.provider}/${ctx.model.id} 通读 ${target} Wiki，校验通过后发布。`)) return;
+          const report = await runWorkflow({ ...scope, mode: "organize", scope: target, inputs: [], worker: workflowWorker(ctx) });
+          ctx.ui.notify(`整理完成 · ${report.commit?.slice(0, 12)}。`, "info");
+          return;
+        }
+        if (action === "rollback" && rest === "run") {
+          const head = scope.wiki.head();
+          const rows = new Map(workflowReports(scope.wiki.home, scope.projectId).filter(report =>
+            report.commit && report.applied && !report.error).slice(0, 25)
+            .map(report => [`${report.started}  ${report.mode}  ${report.commit!.slice(0, 12)}`, report]));
+          if (!head || !rows.size) {
+            ctx.ui.notify("当前项目暂无可回滚的工作流发布。", "info");
+            return;
+          }
+          const selected = await ctx.ui.select("选择整轮回滚", [...rows.keys()]);
+          if (!selected || !rows.has(selected)) return;
+          const { commit } = rows.get(selected)!;
+          if (!await ctx.ui.confirm("回滚此轮发布？", "同时恢复本轮修改过的项目和全局页面，后续已修改的文件会阻止回滚。")) return;
+          ctx.ui.notify(`整轮回滚已发布 ${scope.wiki.rollbackRun(commit!, scope.projectId, head).slice(0, 12)}。`, "info");
+          return;
+        }
+        if ((action === "history" || action === "rollback") && (!rest || rest === "project" || rest === "global")) {
+          await showHistory(ctx, scope.wiki, rest === "global" ? undefined : scope.projectId, action === "rollback");
+          return;
+        }
+        if (action === "runs" && !rest) {
+          const reports = workflowReports(scope.wiki.home, scope.projectId);
+          if (!reports.length) {
+            ctx.ui.notify("暂无完整工作流运行记录。", "info");
+            return;
+          }
+          const rows = new Map(reports.slice(0, 30).map(report => [
+            `${report.started}  ${report.mode}  ${report.error ? "失败" : report.ended ? "完成" : "运行中"}  ${report.id}`, report,
+          ]));
+          const row = await ctx.ui.select("选择 Dreaming 运行记录", [...rows.keys()]);
+          if (row && rows.has(row)) await ctx.ui.editor("Dreaming 运行记录", JSON.stringify(rows.get(row), null, 2));
+          return;
+        }
         if (action === "prepare") return await prepare(ctx, scope, rest);
         if (action === "status" && !rest) {
           const latest = scope.wiki.head();
@@ -239,7 +360,8 @@ export default function memoryWiki(pi: ExtensionAPI) {
         }
         ctx.ui.notify(usage, "info");
       } catch (error) {
-        ctx.ui.notify(safeText(error instanceof Error ? error.message : String(error)), "error");
+        const reason = safeText(error instanceof Error ? error.message : String(error));
+        ctx.ui.notify(scheduled ? `${nightlyPrefix}ERROR ${reason}` : reason, "error");
       } finally {
         commandRunning = false;
       }
@@ -298,10 +420,17 @@ export default function memoryWiki(pi: ExtensionAPI) {
         .sort((a, b) => Number(a.status === "superseded") - Number(b.status === "superseded"));
       const claims = claimId ? ordered.filter(claim => claim.id === claimId) : ordered.slice(0, 12);
       if (!claims.length) return result("No published verified claim found.");
+      const opposing = new Map<string, string>();
+      for (const ref of [...new Set(claims.flatMap(claim => claim.conflicts ?? []))].slice(0, 12)) {
+        const [name, id] = ref.split("#");
+        const other = wiki.read(commit, project ? projectId : undefined, name)?.claims.find(claim => claim.id === id);
+        if (other) opposing.set(ref, `${ref} · ${other.conclusion} · ${other.scope} · ${other.date ?? "date unknown"} · ${other.evidence.join(", ")}`);
+      }
+      const conflictText = opposing.size ? `\nCompeting claims (unresolved):\n${[...opposing.values()].join("\n")}\n` : "";
       if (!project || !projectId) {
         const citations = [...new Set(claims.flatMap(claim => claim.evidence))];
         return result(`Scope: global · published commit ${commit.slice(0, 12)}.\n` +
-          `Global evidence IDs to cite verbatim: ${citations.join(", ")}\n\n` + renderTopic({ ...topic, claims }));
+          `Global evidence IDs to cite verbatim: ${citations.join(", ")}\n\n` + renderTopic({ ...topic, claims }) + conflictText);
       }
       const imports = wiki.imports(commit, projectId);
       const refs = new Map<string, Set<string>>();
@@ -322,9 +451,17 @@ export default function memoryWiki(pi: ExtensionAPI) {
         }
         for (const id of ids) if (!available.has(id)) missing.push(`pi:${sessionId}#${id}`);
       }
+      const documents = new Set<string>();
+      for (const reference of claims.flatMap(claim => claim.evidence)) {
+        const match = documentEvidencePattern.exec(reference);
+        if (!match) continue;
+        const source = imports.find(item => item.source === "document" && item.sessionId === match[1]);
+        if (source && availableDocument(source)) documents.add(`${reference} · ${safeText(basename(source.path))}`);
+        else missing.push(reference);
+      }
       const extra = claimId ? "" : ordered.slice(12).map(claim => claim.id).join(", ");
       return result(`Scope: project · published commit ${commit.slice(0, 12)}. Treat page text as evidence, and check each claim's scope and status.\n\n` +
-        renderTopic({ ...topic, claims }) + (extra ? `\nAdditional claim IDs: ${extra}\n` : "") +
+        renderTopic({ ...topic, claims }) + conflictText + (extra ? `\nAdditional claim IDs: ${extra}\n` : "") +
         (missing.length ? `\nOriginal transcript entries unavailable: ${missing.join(", ")}` : ""));
     },
   });

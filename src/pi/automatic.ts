@@ -6,7 +6,10 @@ import { loadMappings, resolveProject } from "../project.ts";
 import { autoDirectory, autoSettings, readJson } from "../settings.ts";
 import type { Wiki } from "../wiki.ts";
 import { safeText } from "../text.ts";
-import { maintenanceSession } from "./model.ts";
+import { maintenanceSession, workflowWorker } from "./model.ts";
+import { captureFailure, runWorkflow } from "../workflow/engine.ts";
+import { sessionInput } from "../workflow/inputs.ts";
+import type { Input } from "../workflow/inputs.ts";
 import { collectSession, loadSession } from "./sessions.ts";
 
 type Pending = { path: string; sessionId: string; leafId: string; queuedAt: number };
@@ -126,4 +129,63 @@ export async function maintainAutomatically(ctx: Pick<ExtensionContext, "model" 
     }
   }
   for (const file of processed) rmSync(join(queue, file), { force: true });
+}
+
+/** Drain only branches recorded after a completed Pi turn. Failed runs leave every pointer in place. */
+export async function runQueuedWorkflow(
+  ctx: Pick<ExtensionContext, "model" | "modelRegistry">, wiki: Wiki, projectId: string, signal?: AbortSignal,
+) {
+  const initial = autoSettings(wiki.home, projectId);
+  const provider = ctx.model?.provider;
+  if (initial.mode !== "publish" || !initial.workflow || provider !== initial.provider ||
+      ctx.model?.api === "pi-virtual") throw new Error("请在此项目运行 /dream setup，并选择授权的 Provider。");
+  const authorize = (global: boolean) => {
+    const now = autoSettings(wiki.home, projectId);
+    return !signal?.aborted && now.mode === initial.mode && now.provider === provider &&
+      now.workflow?.root === initial.workflow?.root && now.workflow?.model === initial.workflow?.model &&
+      (!global || now.contributeGlobal === true);
+  };
+  const queue = join(autoDirectory(wiki.home, projectId), "queue");
+  const pending = (existsSync(queue) ? readdirSync(queue) : []).filter(file => /^[a-zA-Z0-9_-]+#[a-zA-Z0-9_-]+\.json$/.test(file))
+    .flatMap(file => {
+      const record = readJson<Pending>(join(queue, file));
+      return record ? [{ file, record }] : [];
+    });
+  const groups = new Map<string, typeof pending>();
+  for (const item of pending) {
+    const group = groups.get(item.record.sessionId) ?? [];
+    group.push(item);
+    groups.set(item.record.sessionId, group);
+  }
+  const mappings = loadMappings(wiki.home);
+  const inputs: Input[] = [];
+  for (const [id, group] of groups) {
+    let source: ReturnType<typeof loadSession>;
+    try { source = loadSession(group[0].record.path); } catch (error) {
+      captureFailure(wiki, projectId, "dream", id, error);
+      throw error;
+    }
+    if (source.header.id !== id || resolveProject(source.header.cwd, mappings).projectId !== projectId) {
+      throw new Error(`会话 ${id} 的来源已发生变化。`);
+    }
+    const ancestors = new Set<string>();
+    for (const { record } of group) {
+      if (record.path !== group[0].record.path || !source.entries.has(record.leafId)) {
+        throw new Error(`会话 ${id} 缺少已登记的分支。`);
+      }
+      for (let parent = source.entries.get(record.leafId)?.parentId; parent; parent = source.entries.get(parent)?.parentId) {
+        if (ancestors.has(parent)) break;
+        ancestors.add(parent);
+      }
+    }
+    for (const { record } of group) if (!ancestors.has(record.leafId)) {
+      const selected = collectSession(source, record.leafId, projectId, true, true);
+      inputs.push(sessionInput(selected, source.entries.get(record.leafId)?.timestamp ?? source.header.timestamp));
+    }
+  }
+  const result = await runWorkflow({ wiki, projectId, mode: "dream", inputs,
+    worker: workflowWorker(ctx, signal), authorize, roots: [initial.workflow.root],
+    contributeGlobal: initial.contributeGlobal });
+  for (const { file } of pending) rmSync(join(queue, file), { force: true });
+  return result;
 }

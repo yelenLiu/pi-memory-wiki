@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { storageRoot } from "./project.ts";
 
 export type AutoMode = "off" | "draft" | "publish";
-export type AutoSettings = { mode: AutoMode; provider?: string; contributeGlobal?: boolean };
+export type AutoSettings = { mode: AutoMode; provider?: string; contributeGlobal?: boolean; workflow?: { root: string; model: string } };
 
 export function readJson<T>(path: string): T | undefined {
   try {
@@ -89,6 +89,8 @@ export function autoSettings(home: string, projectId: string): AutoSettings {
   const value = readJson<AutoSettings>(join(autoDirectory(home, projectId), "settings.json")) ?? { mode: "off" };
   if (!["off", "draft", "publish"].includes(value.mode) ||
       (value.contributeGlobal !== undefined && typeof value.contributeGlobal !== "boolean") ||
+      (value.workflow !== undefined && (typeof value.workflow.root !== "string" || !isAbsolute(value.workflow.root) ||
+        typeof value.workflow.model !== "string" || !value.workflow.model)) ||
       (value.mode !== "off" && (typeof value.provider !== "string" || !value.provider))) {
     throw new Error("自动 Dreaming 配置无效。");
   }

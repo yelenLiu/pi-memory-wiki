@@ -1,24 +1,36 @@
 # Pi Memory Wiki
 
-A local memory plugin for Pi. Dreaming turns verified troubleshooting outcomes into Markdown. Project findings stay scoped to the project, and transferable experience can be shared across projects. Pi searches both layers when a question needs prior knowledge.
+Build an evidence-backed Markdown Wiki from documents and keep it current with Pi session transcripts. Pi reads the published Wiki to recall project decisions and reusable global experience. Dreaming can run on a schedule while Pi is closed.
 
-The design draws on Anthropic's [Knowledge Wiki quickstart](https://github.com/anthropics/claude-quickstarts/tree/main/managed-agents/knowledge-wiki), [Dreaming cookbook](https://platform.claude.com/cookbook/managed-agents-cma-dreaming-with-a-dynamic-workflow), and [agent memory research](https://www.anthropic.com/research/components-of-agent-memory). It follows their pattern of distilling source material, retaining provenance and superseded findings, and consulting a compact Wiki when needed. The Pi plugin implements its own session capture, project isolation, global contribution policy, scheduling, and Git publication. Its prompts and code are original.
+## Install
 
-## Install and configure
-
-Requires Pi 1.2.0, Node.js 22.19+, Git, and ripgrep on your PATH. The session reader accepts Pi v3 JSONL.
+Pi 1.2.0 or a compatible version, Node.js 22.19+, Git, and ripgrep are required.
 
 ```sh
-pi install git:github.com/yelenLiu/pi-memory-wiki@v0.2.0
+pi install git:github.com/yelenLiu/pi-memory-wiki@v0.3.0
 ```
 
-For a local checkout, run `pi install .` from the source root.
+Use the same command to upgrade an older GitHub installation. Pi updates the configured tag for the same repository. For local development, run `pi install .` from the checkout. Keep one installation source enabled so the extension registers each tool once.
 
-Open Pi in a project, trust it, select a provider model, and run `/dream setup`. Setup records the global Wiki path in the Pi user-level `AGENTS.md` and the project path in the project's `AGENTS.md`. It enables automatic project Dreaming for the selected provider. You can separately allow the project to contribute verified, sanitized experience to the global Wiki. Global search works in projects where you have never run setup. Run `/dream auto off` to pause a project's automatic maintenance.
+Open a trusted project, choose a concrete provider model, then run `/dream setup`. Setup records the global and project Wiki locations in their respective `AGENTS.md` files. It asks separately whether the project may contribute sanitized findings to global memory and whether to install a macOS user launch agent. The default schedule is local time 01:00. A background provider must be available to Pi in a noninteractive login session, such as a configured Pi OAuth provider. Providers registered only by other extensions are available to interactive workflows. An existing v0.2 project adopts the new workflow when you run setup again.
 
-An existing v0.1 project keeps its chosen maintenance mode. Run `/dream setup` in that project to enable verified automatic publication and choose its global contribution policy.
+The data directory defaults to `~/.local/share/pi-memory-wiki`. Set `PI_MEMORY_WIKI_HOME` to override it. The bare local repository lives at `<data-directory>/wiki`. Keep it outside a public source checkout.
 
-The data directory defaults to `~/.local/share/pi-memory-wiki`. Set `PI_MEMORY_WIKI_HOME` to override it. A path saved through setup is shared by projects using the same Pi config directory. Keep the data directory outside a published source checkout. Git worktree roots and standalone working directories define independent project IDs. To share project memory between explicitly related roots, set the same ID in `config.json` in the data directory. The closest mapped ancestor takes precedence.
+## Use
+
+| Pi command | Behavior |
+| --- | --- |
+| `/dream build <file-or-directory>` | Build or extend the project Wiki from a document corpus after confirming the provider. |
+| `/dream run` | Process queued, completed branches now with the authorized provider. |
+| `/dream organize [project\|global]` | Reorganize an entire Wiki even when there are no new materials. Defaults to the project. |
+| `/dream history [project\|global]` | Select a published revision and view its scoped diff inside Pi. |
+| `/dream rollback [project\|global]` | Restore the selected memory layer to a saved revision through a new commit. |
+| `/dream rollback run` | Reverse the files changed by a specific completed run in both layers, if later versions still match those files. |
+| `/dream runs` | Inspect inputs, read coverage, stage attempts, open gaps, failures, and the published revision. |
+| `/dream schedule [hour]` | Install or update the macOS schedule for this Wiki. |
+| `/dream status` / `/dream auto off` | Inspect settings or stop queueing and automatically processing this project. |
+
+`/dream prepare`, `/dream review`, and `/dream apply` still provide the earlier manual draft workflow for explicitly selected Pi branches. Global memory can be read from projects with no setup. Project recall is limited to the current trusted project. Use the same explicit project ID in `<data-directory>/config.json` to share project memory between selected worktrees:
 
 ```json
 {
@@ -31,34 +43,29 @@ The data directory defaults to `~/.local/share/pi-memory-wiki`. Set `PI_MEMORY_W
 
 ## How it works
 
-| Layer | Contents | Retrieval |
-| --- | --- | --- |
-| Project | Findings, decisions, and limits specific to the current project, with Pi entry citations | The current trusted project |
-| Global | Transferable mechanisms or methods with verified applicability and opaque Wiki citations | Any project with the extension loaded |
+**Document build.** Lead plans the run. Extractors file facts and gaps from their assigned documents. The Resolver reopens original pages to investigate gaps. Analyzers reread their assigned pages, check the draft findings, and verify their part of any Resolver finding with multiple sources. Organizer consolidates the staged Wiki.
 
-### Automatic Dreaming
+Text, Markdown, CSV, TSV, JSON, JSONL, logs, Word OOXML, Excel OOXML, PowerPoint OOXML, and email can be imported. Office OOXML and email use Python 3.8+ with the standard library. On macOS, legacy Word and RTF use `textutil`. PDF import uses `pdftotext` when it can read the document, with macOS PDFKit and Vision as the fallback for scanned pages. The run fails with the filename when source conversion cannot extract text.
 
-After a completed turn, Pi records the persisted branch in a local queue. A pending branch can resume in the next interactive Pi session. A project runs at most once in a rolling 24-hour period, when an interactive Pi session is idle and the queued branch has new verification signals. Each attempt processes up to three sessions. Dreaming uses the configured provider in isolated, tool-free model conversations that receive selected transcript excerpts and related Wiki pages.
+**Dreaming.** An enabled project queues its persisted branch after Pi reports a completed turn. Changes outside the chosen branch, context omissions, media payloads, and recognized secrets are excluded. A nightly run analyzes the complete eligible text in pages, including long results. The queue retains unprocessed inputs through restarts and failed runs. After a successful commit, the run records its imported input fingerprints and drains the processed queue. Separate provider conversations carry only the pages allocated to their roles and use limited Wiki tools.
 
-Verified project claims publish to the local Git Wiki automatically. Corrections can supersede old claims with new evidence while preserving their history. New unverified suggestions stay local for inspection. Projects with global contribution enabled can also publish transferable findings supported by an independent reproduction or a verified public contract. The shared page carries a sanitized summary and an opaque citation. The mapping to the original evidence stays in the contributing project's Git tree. The program checks for common private identifiers and relies on the model to assess transferability.
+**Organizer.** An independent job reads every page of the staged scope. It can merge, rename, and split pages, repair incoming links, group the index, and mark open conflicts or proven corrections. Each original fact and citation is checked after the proposed edit. The Markdown frontmatter, grouped `_index.md`, and per-Wiki `SKILL.md` publish together. An existing v0.2 page is read in place and can be upgraded by first running the Organizer.
 
-For an explicit historical import, `/dream prepare` lets you choose sessions, preview their excerpts, and stage a draft. You can inspect drafts with `/dream review <draft-id>` and publish an explicitly staged import with `/dream apply <draft-id>`.
+**Publication and retrieval.** Verified claims publish automatically. The run report holds unverified candidates and open gaps. The per-project and global trees share an atomic Git publication. Global pages carry sanitized descriptions and opaque evidence IDs, with the private source mapping in the contributing project's tree. `memory_search` searches both layers, and `memory_read` returns applicability, dates when supported, evidence, and opposing claims. Pi reads one published revision per conversational run.
 
-### Retrieval
+## Upstream references
 
-The bundled Skill and tool descriptions guide Pi to look up memory when prior troubleshooting, decisions, or limits matter. `memory_search` defaults to both scopes and puts matching verified project topics first while reserving room for global matches. `memory_read` accepts the returned scope and slug, then shows the claims, applicability, status, and evidence. Each conversational run reads one published Git commit. The next question can see newly published memory in the same Pi session.
+The implementation uses original TypeScript code and prompts. The behavior and local adaptations are tracked in [UPSTREAM.md](UPSTREAM.md).
 
-The bare Git repository at `<data-directory>/wiki` holds `global/_index.md`, `global/topics/`, and `projects/<project-id>/` on its `published` branch. Pending diffs are under `<data-directory>/drafts/`. Run `/dream status` to see the published revision and current project settings.
-
-## Development and verification
+## Verification
 
 ```sh
 npm ci
 npm run typecheck
 npm test
-PI_MEMORY_TEST_MODEL=provider/model node test/pi-acceptance.mjs
+PI_MEMORY_TEST_MODEL=provider/model node test/pi-acceptance.mjs --workflow-only
 ```
 
-The optional live acceptance test uses the selected configured Pi provider, a temporary wiki, and synthetic data. It checks project recall, project isolation, automatic publication, and global recall across projects. Normal provider usage charges can apply.
+The optional live test uses a temporary project and Wiki, the configured Pi provider, and synthetic inputs. It aims to verify document build, standalone organization, unattended Dreaming, and global readback. It uses the same RPC entry as the launch agent, with no persistent changes to the user's Pi settings. Normal provider usage can apply.
 
 [MIT License](LICENSE)

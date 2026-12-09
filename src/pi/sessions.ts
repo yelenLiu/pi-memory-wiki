@@ -94,7 +94,7 @@ function textContent(content: unknown): string {
   return content.flatMap(item => item?.type === "text" && typeof item.text === "string" ? [item.text] : []).join("\n");
 }
 
-export function collectSession(session: ReturnType<typeof loadSession>, leafId: string, projectId: string) {
+export function collectSession(session: ReturnType<typeof loadSession>, leafId: string, projectId: string, full = false, protectQueued = false) {
   const leaf = session.entries.get(leafId);
   if (!leaf) throw new Error(`找不到叶节点或分支终点 ${leafId}。`);
   const branch: SessionEntry[] = [];
@@ -112,33 +112,45 @@ export function collectSession(session: ReturnType<typeof loadSession>, leafId: 
     ancestors.add(entry.id);
   }
 
+  if (protectQueued) {
+    // A user may omit or replace a field after its completed turn was queued.
+    // Suppress such older content until a later completed branch can supply the replacement.
+    const descendants = new Set([leafId]);
+    for (const entry of session.entries.values()) {
+      if (entry.parentId && descendants.has(entry.parentId)) {
+        descendants.add(entry.id);
+        if (entry.type === "context_edit" && ancestors.has(entry.targetId)) edits.set(entry.targetId, null);
+      }
+    }
+  }
+
   const candidates: (Evidence & { order: number })[] = [];
   let excluded = 0;
   for (const [order, entry] of branch.entries()) {
     if (entry.type !== "message") continue;
     const message = entry.message;
     if (message.role !== "user" && message.role !== "assistant" && message.role !== "toolResult") continue;
-    if (message.role === "toolResult" && /^(?:memory_(?:read|search)|read)$/.test(message.toolName)) continue;
+    if (message.role === "toolResult" && (/^memory_(?:read|search)$/.test(message.toolName) || (!full && message.toolName === "read"))) continue;
     const replacement = edits.get(entry.id);
     if (replacement === null) {
       excluded++;
       continue;
     }
     const raw = textContent(replacement ? replacement.content : message.content);
-    if (message.role === "toolResult" && raw.length > 900) {
+    if (!full && message.role === "toolResult" && raw.length > 900) {
       excluded++;
       continue;
     }
     const text = safeText(raw);
     if (!text) continue;
     candidates.push({ id: `pi:${session.header.id}#${entry.id}`, kind: message.role,
-      text: text.length > 1200 ? `${text.slice(0, 1200)}\n[excerpt truncated]` : text,
+      text: !full && text.length > 1200 ? `${text.slice(0, 1200)}\n[excerpt truncated]` : text,
       ...(message.role === "toolResult" && message.isError ? { failedTool: true as const } : {}), order });
   }
   const priority = { user: 3, toolResult: 2, assistant: 1 };
   candidates.sort((a, b) => priority[b.kind] - priority[a.kind] || b.order - a.order);
   let length = 0;
-  const selected = candidates.filter(({ text }) => {
+  const selected = full ? candidates : candidates.filter(({ text }) => {
     if (length + text.length > 7_000) return false;
     length += text.length;
     return true;

@@ -183,7 +183,7 @@ function mergeProposals(result: unknown, all: Map<string, Topic>, allowed: Set<s
       }
       const observation = change.observation == null ? undefined : line(change.observation, 240, "观察");
       const claim: Claim = {
-        id, conclusion: previous?.conclusion ?? conclusion, scope: previous?.scope ?? scope,
+        ...previous, id, conclusion: previous?.conclusion ?? conclusion, scope: previous?.scope ?? scope,
         status: previous?.status === "verified" ? "verified" : status,
         evidence: [...new Set([...(previous?.evidence ?? []), ...refs])],
         observation: previous?.observation ?? observation,
@@ -205,7 +205,7 @@ function mergeProposals(result: unknown, all: Map<string, Topic>, allowed: Set<s
       if (replacements.has(winner) || updated.has(old)) throw new Error("本轮不能同时更新并替代同一条旧结论。");
       claims.set(old, { ...claims.get(old)!, status: "superseded", replacedBy: winner });
     }
-    return { slug, title, tags, claims: [...claims.values()] };
+    return { ...existing, slug, title, tags, claims: [...claims.values()] };
   });
 }
 

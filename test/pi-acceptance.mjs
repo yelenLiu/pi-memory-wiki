@@ -1,16 +1,17 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { Wiki } from "../src/wiki.ts";
-import { autoSettings } from "../src/settings.ts";
+import { autoDirectory, autoSettings } from "../src/settings.ts";
 
 const model = process.env.PI_MEMORY_TEST_MODEL;
-const globalOnly = process.argv.includes("--global-only");
+const workflowOnly = process.argv.includes("--workflow-only");
+const globalOnly = process.argv.includes("--global-only") || workflowOnly;
 if (!model || !model.includes("/")) throw new Error("Set PI_MEMORY_TEST_MODEL=provider/model before running the live fixture acceptance.");
 const root = mkdtempSync(join(tmpdir(), "pi-memory-live-"));
 const agent = join(root, "agent");
@@ -192,30 +193,79 @@ try {
     closeSync(descriptor);
   }
 
+  if (workflowOnly) {
+    const doc = join(root, "fixture-corpus.md");
+    writeFileSync(doc, "# Synthetic service notes\n\nThe demo retry loop stops after three attempts per request. This is the contract for fixture version 9.\n");
+    await withPi(project, true, async ask => {
+      await ask(`/dream build ${doc}`, event => {
+        if (event.method === "confirm") return { confirmed: true };
+        if (event.method === "notify" && event.message.includes("文档 Wiki 已完成")) return { done: true };
+        return undefined;
+      }, true);
+      assert.match(JSON.stringify(wiki.topics(wiki.head(), projectId)), /doc:[a-f0-9]{32}#L/);
+      await ask("/dream organize", event => {
+        if (event.method === "confirm") return { confirmed: true };
+        if (event.method === "notify" && event.message.includes("整理完成")) return { done: true };
+        return undefined;
+      }, true);
+      assert.match(wiki.readMetadata(wiki.head(), projectId, "SKILL.md"), /CONFLICT/);
+    });
+    console.log("Live Pi completed the document build and a standalone whole-Wiki Organizer run.");
+  }
+
   await withPi(project, true, async ask => {
     await ask("/dream setup", event => {
       if (event.method === "select") return { value: event.options.find(item => item.startsWith("允许贡献")) };
-      if (event.method === "confirm") return { confirmed: true };
+      if (event.method === "confirm") return { confirmed: !event.title.includes("01:00") };
       if (event.method === "notify" && event.message.includes("配置已保存")) return { done: true };
       return undefined;
     }, true);
-    assert.deepEqual(autoSettings(home, projectId), { mode: "publish", provider: model.split("/")[0], contributeGlobal: true });
+    const config = autoSettings(home, projectId);
+    assert.equal(config.mode, "publish");
+    assert.equal(config.provider, model.split("/")[0]);
+    assert.equal(config.contributeGlobal, true);
+    assert.equal(config.workflow.model, model.slice(model.indexOf("/") + 1));
     assert.match(readFileSync(join(agent, "AGENTS.md"), "utf8"), /global\//);
     assert.match(readFileSync(join(project, "AGENTS.md"), "utf8"), /projects\/fixture-mail\//);
-    answer(await ask("本轮是独立的最小复现实验，不依赖当前项目。我确认用 Node.js 实测了同一文件系统内的 POSIX rename 原子替换：先打开旧文件描述符，再用同目录临时文件替换目标。替换后新打开的路径读到新内容，已有描述符保持读到旧内容。此验证不涉及掉电持久性。请简单回复收到。"));
-    const deadline = Date.now() + 120_000;
-    while (Date.now() < deadline && !wiki.topics(wiki.head(), undefined).length) await delay(1000);
-    const global = wiki.topics(wiki.head(), undefined);
-    assert.ok(global.some(topic => /rename/i.test([topic.slug, topic.title, ...topic.tags].join(" ")) &&
-      topic.claims.some(claim => claim.status === "verified" && claim.evidence.some(id => /^wiki:[a-f0-9]{32}$/.test(id)))), JSON.stringify(global));
+    answer(await ask("本轮是独立的最小复现实验，不依赖当前项目。我确认用 Node.js 实测了同一文件系统内的 POSIX rename 原子替换：先打开旧文件描述符，再用同目录临时文件替换目标。替换后新打开的路径读到新内容，已有描述符保持读到旧内容。此验证不涉及掉电持久性，希望把这条可复用经验记到全局 Wiki。请简单回复收到。"));
+    const queue = join(autoDirectory(home, projectId), "queue");
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline && (!existsSync(queue) || !readdirSync(queue).length)) await delay(100);
+    assert.ok(readdirSync(queue).length, "Pi did not persist the completed branch.");
   }, { persist: true });
 
+  const pi = resolve(execFileSync("which", ["pi"], { encoding: "utf8" }).trim());
+  const nightly = execFileSync(process.execPath, ["src/pi/nightly.mjs", agent, home, pi], { encoding: "utf8", timeout: 360_000 });
+  console.log(nightly.trim());
+  const global = wiki.topics(wiki.head(), undefined);
+  assert.ok(global.some(topic => /rename/i.test([topic.slug, topic.title, ...topic.tags].join(" ")) &&
+    topic.claims.some(claim => claim.status === "verified" && claim.evidence.some(id => /^wiki:[a-f0-9]{32}$/.test(id)))), JSON.stringify(global));
   const globalRecall = await withPi(unrelated, true, ask => ask("用全局记忆查一下，同一文件系统 rename 原子替换后，已经打开的旧文件描述符能读到什么？请逐字复制工具输出中以 wiki: 开头的全局证据 ID。"));
   assert.ok(globalRecall.some(event => event.type === "tool_execution_start" && event.toolName === "memory_search"));
   assert.ok(globalRecall.some(event => event.type === "tool_execution_start" && event.toolName === "memory_read"));
   assert.match(answer(globalRecall), /wiki:[a-f0-9]{32}/);
   assert.doesNotMatch(answer(globalRecall), /pi:test-mail|ZEPHYR-ACCT-LOCK/);
   console.log("Automatic Dreaming published a verified independent reproduction to global memory. An unrelated project retrieved only the global citation.");
+
+  await withPi(project, true, async ask => {
+    await ask("/dream history global", event => {
+      if (event.method === "select") return { value: event.options[0] };
+      if (event.method === "editor") {
+        assert.match(event.prefill, /global\/topics\//);
+        return { cancelled: true, done: true };
+      }
+      return undefined;
+    }, true);
+    await ask("/dream rollback run", event => {
+      if (event.method === "select") return { value: event.options[0] };
+      if (event.method === "confirm") return { confirmed: true };
+      if (event.method === "notify" && event.message.includes("整轮回滚已发布")) return { done: true };
+      return undefined;
+    }, true);
+  });
+  assert.deepEqual(wiki.topics(wiki.head(), undefined), []);
+  if (workflowOnly) assert.match(JSON.stringify(wiki.topics(wiki.head(), projectId)), /doc:[a-f0-9]{32}#L/);
+  console.log("Pi showed the published change and rolled back one complete run while preserving the earlier Wiki.");
 } finally {
   rmSync(root, { recursive: true, force: true });
 }
